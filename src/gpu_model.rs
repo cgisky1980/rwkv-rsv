@@ -256,6 +256,14 @@ enum SeqBufSlot {
     BatchStep,
     /// 分块批量 prefill（`forward_seq_batch_chunk`）。
     BatchPrefill,
+    BatchPrefillShort,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeqOutput {
+    Last,
+    Verify,
+    StateOnly,
 }
 
 /// RWKV-7 GPU 模型：权重上传一次，forward 时复用工作缓冲与状态
@@ -287,6 +295,9 @@ pub struct GpuModel {
     // 一块缓冲，客户端「批量 prefill 与单序列 prefill 交替」时每次调用都会
     // clear_cache + 重建 ~45 个缓冲。
     batch_prefill_bufs: Option<SeqBuffers>,
+    short_prefill_bufs: Option<SeqBuffers>,
+    prefill_width: usize,
+    short_alloc_failed: bool,
     // 分块 prefill 用的小状态（宽度 = `prefill_chunk_slots()`）。
     // 动机：解码并发可以到 256，但 prefill 工作区不该跟着涨（见 forward_seq_batch_padded）。
     prefill_state: Option<(usize, State)>,
@@ -1072,6 +1083,9 @@ impl GpuModel {
             seq_bufs: None,
             batch_seq_bufs: None,
             batch_prefill_bufs: None,
+            short_prefill_bufs: None,
+            prefill_width: 0,
+            short_alloc_failed: false,
             prefill_state: None,
             batch_step_tmp: None,
             selfloop_bufs: Vec::new(),
@@ -1532,6 +1546,9 @@ impl GpuModel {
             seq_bufs: None,
             batch_seq_bufs: None,
             batch_prefill_bufs: None,
+            short_prefill_bufs: None,
+            prefill_width: 0,
+            short_alloc_failed: false,
             prefill_state: None,
             batch_step_tmp: None,
             selfloop_bufs: Vec::new(),
@@ -2065,6 +2082,7 @@ impl GpuModel {
             SeqBufSlot::Shared => self.seq_bufs.take(),
             SeqBufSlot::BatchStep => self.batch_seq_bufs.take(),
             SeqBufSlot::BatchPrefill => self.batch_prefill_bufs.take(),
+            SeqBufSlot::BatchPrefillShort => self.short_prefill_bufs.take(),
         };
         if cur.as_ref().is_none_or(|sb| sb.t != bt) {
             self.backend.clear_cache();
@@ -2088,6 +2106,7 @@ impl GpuModel {
             SeqBufSlot::Shared => self.seq_bufs = Some(bufs),
             SeqBufSlot::BatchStep => self.batch_seq_bufs = Some(bufs),
             SeqBufSlot::BatchPrefill => self.batch_prefill_bufs = Some(bufs),
+            SeqBufSlot::BatchPrefillShort => self.short_prefill_bufs = Some(bufs),
         }
     }
 
@@ -2318,14 +2337,102 @@ impl GpuModel {
             )
             .into());
         }
-        let (seeds, seq_bufs, _l, _t, _b, tok) = self.forward_seq_batch_core(
-            state,
-            tokens_batch,
-            Some(pad_to),
-            SeqBufSlot::BatchPrefill,
-        )?;
+        let start = std::time::Instant::now();
+        let width = tokens_batch.len();
+        if width != state.batch() {
+            return Err("forward_seq_batch_chunk: state width mismatch".into());
+        }
+        let longest = tokens_batch.iter().map(Vec::len).max().unwrap();
+        let short_enabled = pad_to == 768
+            && std::env::var("PREFILL_SHORT_BUCKET").as_deref() == Ok("1")
+            && self.backend.supports_imma_seq()
+            && self.layers.iter().all(|l| {
+                [
+                    l.receptance_a8,
+                    l.key_a8,
+                    l.value_a8,
+                    l.att_output_a8,
+                    l.ffn_key_a8,
+                    l.ffn_value_a8,
+                ]
+                .iter()
+                .all(Option::is_some)
+                    && [
+                        l.receptance_i6,
+                        l.key_i6,
+                        l.value_i6,
+                        l.att_output_i6,
+                        l.ffn_key_i6,
+                        l.ffn_value_i6,
+                    ]
+                    .iter()
+                    .all(Option::is_none)
+            });
+        if width != self.prefill_width {
+            self.backend.clear_cache();
+            for mut buffers in [
+                self.batch_prefill_bufs.take(),
+                self.short_prefill_bufs.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                buffers.free(self.backend.as_mut());
+            }
+            self.prefill_width = width;
+            self.short_alloc_failed = false;
+        }
+        let mut selected = pad_to.max(longest);
+        let mut slot = SeqBufSlot::BatchPrefill;
+        let mut reused = self
+            .batch_prefill_bufs
+            .as_ref()
+            .is_some_and(|b| b.t == width * selected);
+        if short_enabled && longest <= 128 && !self.short_alloc_failed {
+            reused = self.short_prefill_bufs.is_some();
+            if !reused {
+                // Reserve before touching recurrent state. An allocation failure is safe to retry.
+                match self.take_seq_bufs(width * 128, SeqBufSlot::BatchPrefillShort) {
+                    Ok(bufs) => self.short_prefill_bufs = Some(bufs),
+                    Err(error) => {
+                        self.short_alloc_failed = true;
+                        log::warn!("prefill short bucket unavailable for width {width}: {error}");
+                    }
+                }
+            }
+            if self.short_prefill_bufs.is_some() {
+                selected = 128;
+                slot = SeqBufSlot::BatchPrefillShort;
+            }
+        }
+        if slot == SeqBufSlot::BatchPrefill && self.short_prefill_bufs.is_some() && !reused {
+            // A short first request must not reserve the memory needed by the full bucket.
+            match self.take_seq_bufs(width * selected, slot) {
+                Ok(bufs) => self.batch_prefill_bufs = Some(bufs),
+                Err(_) => {
+                    self.backend.clear_cache();
+                    self.short_prefill_bufs
+                        .take()
+                        .unwrap()
+                        .free(self.backend.as_mut());
+                    self.short_alloc_failed = true;
+                }
+            }
+        }
+        let (seeds, seq_bufs, _l, _t, _b, tok) =
+            self.forward_seq_batch_core(state, tokens_batch, Some(selected), slot)?;
         self.backend.free_tensor(tok);
-        self.put_seq_bufs(seq_bufs, SeqBufSlot::BatchPrefill);
+        self.put_seq_bufs(seq_bufs, slot);
+        if std::env::var("PREFILL_TRACE").as_deref() == Ok("1") {
+            self.backend.synchronize()?;
+            log::info!(
+                "prefill_chunk width={width} input_rows={} padded_rows={} pad={selected} reused={reused} ms={:.2}",
+                tokens_batch.iter().map(Vec::len).sum::<usize>(),
+                width * selected,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            self.log_vram("prefill_chunk");
+        }
         Ok(seeds)
     }
 
@@ -5016,7 +5123,7 @@ impl GpuModel {
     /// 前向推理（sequence-parallel，web-rwkv 风格）：接受外部 `State`。
     /// 把整段 T 个 token 一次贯穿各层，返回最后 token 的 logits [vocab]。
     pub fn forward_seq_with_state(&mut self, state: &mut State, tokens: &[u32]) -> R<Vec<f32>> {
-        let (logits, _) = self.forward_seq_impl(state, tokens, false)?;
+        let (logits, _) = self.forward_seq_impl(state, tokens, SeqOutput::Last)?;
         Ok(logits)
     }
 
@@ -5033,23 +5140,31 @@ impl GpuModel {
         state: &mut State,
         tokens: &[u32],
     ) -> R<Vec<u32>> {
-        let (_, picks) = self.forward_seq_impl(state, tokens, true)?;
+        let (_, picks) = self.forward_seq_impl(state, tokens, SeqOutput::Verify)?;
         Ok(picks)
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Advance the recurrent state through a nonempty chunk without producing logits.
+    pub fn advance_seq_with_state(&mut self, state: &mut State, tokens: &[u32]) -> R<()> {
+        self.forward_seq_impl(state, tokens, SeqOutput::StateOnly)?;
+        Ok(())
+    }
+
     fn forward_seq_impl(
         &mut self,
         state: &mut State,
         tokens: &[u32],
-        verify: bool,
+        output: SeqOutput,
     ) -> R<(Vec<f32>, Vec<u32>)> {
+        let verify = output == SeqOutput::Verify;
         let t = tokens.len();
         assert!(t >= 1, "forward_seq requires at least 1 token");
         let (c, n, vocab) = (self.config.n_embd, self.config.head_size, self.config.vocab);
 
-        // 按需创建/复用序列并行缓冲（T 变化时重建）
-        if self.seq_bufs.as_ref().is_none_or(|sb| sb.t != t) {
+        // Run the first long pass eagerly so CUDA can grow its W8A8 scratch outside capture.
+        let new_shape = self.seq_bufs.as_ref().is_none_or(|sb| sb.t != t);
+        if new_shape {
             // T 变化 → 新缓冲地址 + 新 spec，旧 kernel 缓存失效，清空避免耗尽 descriptor pool
             self.backend.clear_cache();
             // 释放旧缓冲的设备内存（防泄漏：注册表残留分配）
@@ -5077,6 +5192,10 @@ impl GpuModel {
         }
         let sb = &mut seq_bufs;
 
+        // Recording a graph swaps the host handles as layers rotate their residual outputs.
+        // Replay only executes device commands. Keep the next upload at the captured input.
+        let residual_handles = (sb.x, sb.y_out, sb.v2);
+
         // 收集整段嵌入行 [t, c]（用 CPU 缓存，避免每次下载 671MB 的 emb_ln 表）
         let emb_ln = &self.emb_ln_cpu;
         let mut x_data = vec![0.0; t * c];
@@ -5102,7 +5221,8 @@ impl GpuModel {
             Some("0") => false,
             Some(_) => true,
             None => graph_default,
-        } && std::env::var("GEMM_DIAG").is_err()
+        } && !(t >= 64 && new_shape)
+            && std::env::var("GEMM_DIAG").is_err()
             && std::env::var("PROFILE").is_err();
         // 图 key：验证路径的 kernel 序列与同 T 的普通 prefill **不同**（head 全 T 行 + 逐位置
         // 保存），必须分开缓存，否则会重放到另一条序列上（静默算错）。
@@ -5111,11 +5231,12 @@ impl GpuModel {
         // ★ 再混进「换档代次」（`set_graph_arm_epoch`）：进程内 A/B 切换任何**改变 kernel 序列**
         // 的门（如 `SEQ_NORMSUM`）时必须换 key，否则重放的是上一臂捕获的图（数字全是假的）。
         let arm = graph_arm_epoch() & 0xF;
-        let gkey = if verify {
-            t | (1usize << 40) | ((state.uid() as usize & 0xFFFF) << 44) | (arm << 60)
-        } else {
-            t | ((state.uid() as usize & 0xFFFF) << 44) | (arm << 60)
+        let output_key = match output {
+            SeqOutput::Last => 0,
+            SeqOutput::Verify => 1usize << 40,
+            SeqOutput::StateOnly => 1usize << 43,
         };
+        let gkey = t | output_key | ((state.uid() as usize & 0xFFFF) << 44) | (arm << 60);
         if prefill_graph && self.backend.prefill_graph_valid(gkey)? {
             self.backend.prefill_graph_replay_keyed(gkey)?;
         } else {
@@ -5139,59 +5260,61 @@ impl GpuModel {
             }
             self.backend.end_batch()?;
 
-            // ln_out + head（只算最后 token，避免 [T, vocab] 全量 GEMM 与 67MB 下载）
-            self.backend.begin_batch()?;
-            if std::env::var("HEAD_DIAG").is_ok() {
-                log::info!("[HEAD] norm start");
-            }
-            // x_norm = layer_norm(x, ln_out_w, ln_out_b) over T 个 token
-            self.backend.norm(
-                sb.x,
-                self.ln_out_w,
-                self.ln_out_b,
-                sb.x_norm,
-                c,
-                1,
-                LN_EPS,
-                t,
-            )?;
-            if verify {
-                // 验证：head 一次算全 T 行 → logits_t [T, vocab]（随后逐行 argmax）
-                let logits_t = sb.logits_t.ok_or("verify: logits_t 未分配")?;
-                if let Some(wqh) = wq(self.head_i6, self.head_a8) {
-                    self.backend
-                        .w_plain(&wqh, sb.x_norm, logits_t, vocab, c, t)?;
-                } else {
-                    let w16 = self.head_w16.ok_or("head 既无 int8 也无 fp16 权重")?;
-                    self.backend
-                        .gemv_f16(w16, sb.x_norm, logits_t, vocab, c, t)?;
+            if output != SeqOutput::StateOnly {
+                // ln_out + head（只算最后 token，避免 [T, vocab] 全量 GEMM 与 67MB 下载）
+                self.backend.begin_batch()?;
+                if std::env::var("HEAD_DIAG").is_ok() {
+                    log::info!("[HEAD] norm start");
                 }
-                // drafter 的 `h` 就是每行的 `ln_out(x)`：存进 taps[p][0]
-                if let Some(vs) = sb.vsaves.as_ref() {
-                    let mut items = Vec::with_capacity(t);
-                    for p in 0..t.min(vs.taps.len()) {
-                        items.push((sb.x_norm, p * c, vs.taps[p][0], 0, c));
+                // x_norm = layer_norm(x, ln_out_w, ln_out_b) over T 个 token
+                self.backend.norm(
+                    sb.x,
+                    self.ln_out_w,
+                    self.ln_out_b,
+                    sb.x_norm,
+                    c,
+                    1,
+                    LN_EPS,
+                    t,
+                )?;
+                if verify {
+                    // 验证：head 一次算全 T 行 → logits_t [T, vocab]（随后逐行 argmax）
+                    let logits_t = sb.logits_t.ok_or("verify: logits_t 未分配")?;
+                    if let Some(wqh) = wq(self.head_i6, self.head_a8) {
+                        self.backend
+                            .w_plain(&wqh, sb.x_norm, logits_t, vocab, c, t)?;
+                    } else {
+                        let w16 = self.head_w16.ok_or("head 既无 int8 也无 fp16 权重")?;
+                        self.backend
+                            .gemv_f16(w16, sb.x_norm, logits_t, vocab, c, t)?;
                     }
-                    self.backend.copy_ranges(&items)?;
+                    // drafter 的 `h` 就是每行的 `ln_out(x)`：存进 taps[p][0]
+                    if let Some(vs) = sb.vsaves.as_ref() {
+                        let mut items = Vec::with_capacity(t);
+                        for p in 0..t.min(vs.taps.len()) {
+                            items.push((sb.x_norm, p * c, vs.taps[p][0], 0, c));
+                        }
+                        self.backend.copy_ranges(&items)?;
+                    }
+                } else {
+                    if std::env::var("HEAD_DIAG").is_ok() {
+                        log::info!("[HEAD] copy_token start");
+                    }
+                    // head_in = x_norm[T-1]（末 token 行）
+                    self.backend
+                        .copy_token(sb.x_norm, sb.head_in, c, c, t - 1)?;
+                    if std::env::var("HEAD_DIAG").is_ok() {
+                        log::info!("[HEAD] head_gemv start");
+                    }
+                    // logits = head_in @ head.T，输出 [vocab]（int8 量化 head 省 4× 带宽）
+                    self.head_gemv(sb.head_in, sb.logits, vocab, c)?;
+                    if std::env::var("HEAD_DIAG").is_ok() {
+                        log::info!("[HEAD] head_gemv done");
+                    }
                 }
-            } else {
-                if std::env::var("HEAD_DIAG").is_ok() {
-                    log::info!("[HEAD] copy_token start");
-                }
-                // head_in = x_norm[T-1]（末 token 行）
-                self.backend
-                    .copy_token(sb.x_norm, sb.head_in, c, c, t - 1)?;
-                if std::env::var("HEAD_DIAG").is_ok() {
-                    log::info!("[HEAD] head_gemv start");
-                }
-                // logits = head_in @ head.T，输出 [vocab]（int8 量化 head 省 4× 带宽）
-                self.head_gemv(sb.head_in, sb.logits, vocab, c)?;
-                if std::env::var("HEAD_DIAG").is_ok() {
-                    log::info!("[HEAD] head_gemv done");
-                }
-            }
 
-            self.backend.end_batch()?;
+                self.backend.end_batch()?;
+            }
             if prefill_graph {
                 self.backend.end_prefill_capture()?;
                 // 捕获不执行 kernel，立即重放一次以产生本次输出（同 T 后续调用直接走重放）。
@@ -5241,11 +5364,15 @@ impl GpuModel {
                 picks.push(best as u32);
             }
             (Vec::new(), picks)
+        } else if output == SeqOutput::StateOnly {
+            (Vec::new(), Vec::new())
         } else {
             (self.backend.download(sb.logits)?, Vec::new())
         };
 
-        // 归还 seq_bufs
+        if prefill_graph {
+            (sb.x, sb.y_out, sb.v2) = residual_handles;
+        }
         self.seq_bufs = Some(seq_bufs);
 
         Ok((last_logits, picks))
@@ -7686,11 +7813,14 @@ impl Bundle {
         let vocab = self.info().num_vocab;
         match input.option {
             RnnOption::Last => {
-                let mut logits = vec![0.0f32; vocab];
-                for block in input.tokens.chunks(cs) {
-                    logits = self.model.forward_seq_with_state(&mut self.state, block)?;
+                let mut chunks = input.tokens.chunks(cs);
+                let Some(last) = chunks.next_back() else {
+                    return Ok(vec![0.0; vocab]);
+                };
+                for block in chunks {
+                    self.model.advance_seq_with_state(&mut self.state, block)?;
                 }
-                Ok(logits)
+                self.model.forward_seq_with_state(&mut self.state, last)
             }
             // Full：每个 token 单独前向，收集每位置 logits（prompt 一次性打分/state tuning 用）
             RnnOption::Full => {
@@ -8479,95 +8609,88 @@ impl SeqBuffers {
         cfg: &ModelConfig,
     ) -> R<Self> {
         let m_pad = t.div_ceil(256) * 256;
-        let mk = |b: &mut dyn ComputeBackend, len: usize| -> R<TensorId> {
-            let buf = b.create_tensor(len, TensorDtype::F32)?;
-            b.upload(buf, &vec![0.0; len])?;
-            Ok(buf)
+        // Keep ownership until construction succeeds, including tensors whose upload fails.
+        let mut allocated = Vec::new();
+        let mut alloc = |len: usize, dtype, zero| -> R<TensorId> {
+            let id = backend.create_tensor(len, dtype)?;
+            allocated.push(id);
+            if zero {
+                backend.upload(id, &vec![0.0; len])?;
+            }
+            Ok(id)
         };
-        let mk_c = |b: &mut dyn ComputeBackend, len: usize| -> R<TensorId> {
-            let buf = b.create_tensor(t * len, TensorDtype::F32)?;
-            b.upload(buf, &vec![0.0; t * len])?;
-            Ok(buf)
-        };
-        let mk_pad = |b: &mut dyn ComputeBackend, len: usize| -> R<TensorId> {
-            let buf = b.create_tensor(m_pad * len, TensorDtype::F32)?;
-            b.upload(buf, &vec![0.0; m_pad * len])?;
-            Ok(buf)
-        };
-        let mk_f16 = |b: &mut dyn ComputeBackend, len: usize| -> R<TensorId> {
-            let buf = b.create_tensor(m_pad * len, TensorDtype::F16)?;
-            b.upload(buf, &vec![0.0; m_pad * len])?;
-            Ok(buf)
-        };
-
-        Ok(Self {
-            t,
-            m_pad,
-            x: mk_pad(&mut *backend, c)?,
-            ln1: mk_c(&mut *backend, c)?,
-            xr: mk_c(&mut *backend, c)?,
-            xw: mk_c(&mut *backend, c)?,
-            xk: mk_c(&mut *backend, c)?,
-            xv: mk_c(&mut *backend, c)?,
-            xa: mk_c(&mut *backend, c)?,
-            xg: mk_c(&mut *backend, c)?,
-            r: mk_pad(&mut *backend, c)?,
-            k: mk_pad(&mut *backend, c)?,
-            v: mk_pad(&mut *backend, c)?,
-            v_first: mk_pad(&mut *backend, c)?,
-            v_full: mk_pad(&mut *backend, c)?,
-            gate: mk_c(&mut *backend, c)?,
-            w_full: mk_pad(&mut *backend, c)?,
-            w_sig: mk_c(&mut *backend, c)?,
-            w: mk_c(&mut *backend, c)?,
-            a_full: mk_pad(&mut *backend, c)?,
-            a: mk_c(&mut *backend, c)?,
-            kk_l2: mk_c(&mut *backend, c)?,
-            k_mod: mk_c(&mut *backend, c)?,
-            b_vec: mk_c(&mut *backend, c)?,
-            y: mk_c(&mut *backend, c)?,
-            y_norm: mk_c(&mut *backend, c)?,
-            g: mk_pad(&mut *backend, c)?,
-            y_g: mk_c(&mut *backend, c)?,
-            y_out: mk_pad(&mut *backend, c)?,
-            diag_out_ref: mk_pad(&mut *backend, c)?,
-            ln2: mk_c(&mut *backend, c)?,
-            xb: mk_c(&mut *backend, c)?,
-            v2: mk_pad(&mut *backend, c)?,
-            x_norm: mk_c(&mut *backend, c)?,
-            tmp_c: mk_c(&mut *backend, c)?,
-            v_mid: mk_pad(&mut *backend, cfg.v_mid_pad)?,
-            w_mid: mk_pad(&mut *backend, cfg.w_mid_pad)?,
-            a_mid: mk_pad(&mut *backend, cfg.a_mid_pad)?,
-            g_mid: mk_pad(&mut *backend, cfg.g_mid_pad)?,
-            r2: mk_pad(&mut *backend, cfg.ffn_hidden)?,
-            head_in: mk(&mut *backend, c)?,
-            logits: mk(&mut *backend, vocab)?,
-            xr16: mk_f16(&mut *backend, c)?,
-            xk16: mk_f16(&mut *backend, c)?,
-            xv16: mk_f16(&mut *backend, c)?,
-            xw16: mk_f16(&mut *backend, c)?,
-            xa16: mk_f16(&mut *backend, c)?,
-            xg16: mk_f16(&mut *backend, c)?,
-            y_g16: mk_f16(&mut *backend, c)?,
-            xb16: mk_f16(&mut *backend, c)?,
-            r2_16: mk_f16(&mut *backend, cfg.ffn_hidden)?,
-            v_mid16: mk_f16(&mut *backend, cfg.v_mid_pad)?,
-            w_mid16: mk_f16(&mut *backend, cfg.w_mid_pad)?,
-            a_mid16: mk_f16(&mut *backend, cfg.a_mid_pad)?,
-            g_mid16: mk_f16(&mut *backend, cfg.g_mid_pad)?,
-            // dequant 每次 GEMM 前全量覆写，无需零初始化上传
-            w_scratch: backend.create_tensor(cfg.ffn_hidden * c, TensorDtype::F16)?,
-            // 验证前向（MTP）按需分配
-            logits_t: None,
-            vsaves: None,
-            // 小 T 融合核的 f16 `v` 暂存（`[T, C]`，与 seq 缓冲同寿命）
-            v16_t: {
-                let buf = backend.create_tensor(t * c, TensorDtype::F16)?;
-                backend.upload(buf, &vec![0.0f32; t * c])?;
-                buf
-            },
-        })
+        let result = (|| {
+            Ok(Self {
+                t,
+                m_pad,
+                x: alloc(m_pad * c, TensorDtype::F32, true)?,
+                ln1: alloc(t * c, TensorDtype::F32, true)?,
+                xr: alloc(t * c, TensorDtype::F32, true)?,
+                xw: alloc(t * c, TensorDtype::F32, true)?,
+                xk: alloc(t * c, TensorDtype::F32, true)?,
+                xv: alloc(t * c, TensorDtype::F32, true)?,
+                xa: alloc(t * c, TensorDtype::F32, true)?,
+                xg: alloc(t * c, TensorDtype::F32, true)?,
+                r: alloc(m_pad * c, TensorDtype::F32, true)?,
+                k: alloc(m_pad * c, TensorDtype::F32, true)?,
+                v: alloc(m_pad * c, TensorDtype::F32, true)?,
+                v_first: alloc(m_pad * c, TensorDtype::F32, true)?,
+                v_full: alloc(m_pad * c, TensorDtype::F32, true)?,
+                gate: alloc(t * c, TensorDtype::F32, true)?,
+                w_full: alloc(m_pad * c, TensorDtype::F32, true)?,
+                w_sig: alloc(t * c, TensorDtype::F32, true)?,
+                w: alloc(t * c, TensorDtype::F32, true)?,
+                a_full: alloc(m_pad * c, TensorDtype::F32, true)?,
+                a: alloc(t * c, TensorDtype::F32, true)?,
+                kk_l2: alloc(t * c, TensorDtype::F32, true)?,
+                k_mod: alloc(t * c, TensorDtype::F32, true)?,
+                b_vec: alloc(t * c, TensorDtype::F32, true)?,
+                y: alloc(t * c, TensorDtype::F32, true)?,
+                y_norm: alloc(t * c, TensorDtype::F32, true)?,
+                g: alloc(m_pad * c, TensorDtype::F32, true)?,
+                y_g: alloc(t * c, TensorDtype::F32, true)?,
+                y_out: alloc(m_pad * c, TensorDtype::F32, true)?,
+                diag_out_ref: alloc(m_pad * c, TensorDtype::F32, true)?,
+                ln2: alloc(t * c, TensorDtype::F32, true)?,
+                xb: alloc(t * c, TensorDtype::F32, true)?,
+                v2: alloc(m_pad * c, TensorDtype::F32, true)?,
+                x_norm: alloc(t * c, TensorDtype::F32, true)?,
+                tmp_c: alloc(t * c, TensorDtype::F32, true)?,
+                v_mid: alloc(m_pad * cfg.v_mid_pad, TensorDtype::F32, true)?,
+                w_mid: alloc(m_pad * cfg.w_mid_pad, TensorDtype::F32, true)?,
+                a_mid: alloc(m_pad * cfg.a_mid_pad, TensorDtype::F32, true)?,
+                g_mid: alloc(m_pad * cfg.g_mid_pad, TensorDtype::F32, true)?,
+                r2: alloc(m_pad * cfg.ffn_hidden, TensorDtype::F32, true)?,
+                head_in: alloc(c, TensorDtype::F32, true)?,
+                logits: alloc(vocab, TensorDtype::F32, true)?,
+                xr16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xk16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xv16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xw16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xa16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xg16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                y_g16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                xb16: alloc(m_pad * c, TensorDtype::F16, true)?,
+                r2_16: alloc(m_pad * cfg.ffn_hidden, TensorDtype::F16, true)?,
+                v_mid16: alloc(m_pad * cfg.v_mid_pad, TensorDtype::F16, true)?,
+                w_mid16: alloc(m_pad * cfg.w_mid_pad, TensorDtype::F16, true)?,
+                a_mid16: alloc(m_pad * cfg.a_mid_pad, TensorDtype::F16, true)?,
+                g_mid16: alloc(m_pad * cfg.g_mid_pad, TensorDtype::F16, true)?,
+                // dequant 每次 GEMM 前全量覆写，无需零初始化上传
+                w_scratch: alloc(cfg.ffn_hidden * c, TensorDtype::F16, false)?,
+                // 验证前向（MTP）按需分配
+                logits_t: None,
+                vsaves: None,
+                // 小 T 融合核的 f16 `v` 暂存（`[T, C]`，与 seq 缓冲同寿命）
+                v16_t: alloc(t * c, TensorDtype::F16, true)?,
+            })
+        })();
+        if result.is_err() {
+            for id in allocated {
+                backend.free_tensor(id);
+            }
+        }
+        result
     }
 }
 

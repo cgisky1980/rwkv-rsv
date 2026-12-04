@@ -28,6 +28,31 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let prompt: Vec<u32> = (0..pt).map(|i| (i % 1000) as u32 + 1).collect();
 
+    // Paired timing for two intermediate chunks followed by a final logits readback.
+    if std::env::var("PF_CHUNK_AB").as_deref() == Ok("1") {
+        for rep in 0..7 {
+            for skip in [rep % 2 == 0, rep % 2 != 0] {
+                bundle.reset()?;
+                let start = std::time::Instant::now();
+                for _ in 0..2 {
+                    if skip {
+                        bundle
+                            .model
+                            .advance_seq_with_state(&mut bundle.state, &prompt)?;
+                    } else {
+                        bundle.infer_seq(&prompt)?;
+                    }
+                }
+                bundle.infer_seq(&prompt)?;
+                println!(
+                    "serial rep={rep} skip={skip} tokens={} ms={:.2}",
+                    3 * pt,
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        return Ok(());
+    }
     // 预热 prefill kernel（首次含 JIT 编译，不计时）
     let _ = bundle.infer_seq(&prompt)?;
     bundle.reset()?;

@@ -1,0 +1,12 @@
+{"prompt":"User: 请列出 docs 下的文件。应该调用哪个工具？A 搜索日志 B 列目录 C 写文件 只回答选项字母。\n\nAssistant:","answer":"B"}
+{"prompt":"User: 用户要求查看天气，哪个参数表示城市？A city B date C format 只回答选项字母。\n\nAssistant:","answer":"A"}
+{"prompt":"User: 选择正确的算式。A 7+5=11 B 7+5=13 C 7+5=12 只回答选项字母。\n\nAssistant:","answer":"C"}
+{"prompt":"User: 一次调用超时，需要幂等重试。哪个字段用来识别相同请求？A 颜色 B 请求编号 C 温度 只回答选项字母。\n\nAssistant:","answer":"B"}
+{"prompt":"User: 如果今天是周一，后天是周几？A 周三 B 周四 C 周五 只回答选项字母。\n\nAssistant:","answer":"A"}
+{"prompt":"User: 想读取 README.md 的内容，应选择哪个动作？A 删除目录 B 上传文件 C 读文件 只回答选项字母。\n\nAssistant:","answer":"C"}
+{"prompt":"User: 哪个城市是法国首都？A 里昂 B 巴黎 C 马赛 只回答选项字母。\n\nAssistant:","answer":"B"}
+{"prompt":"User: 请从工具返回的三个字段中找出运行时间。A elapsed_ms B file_name C hash 只回答选项字母。\n\nAssistant:","answer":"A"}
+{"prompt":"User: 在本地 Git 仓库中看未提交的变更，应使用什么命令？A git clone B git push C git diff 只回答选项字母。\n\nAssistant:","answer":"C"}
+{"prompt":"User: 把一天按小时计算是多少？A 12 B 24 C 60 只回答选项字母。\n\nAssistant:","answer":"B"}
+{"prompt":"User: 文件需要按修改时间排序。应选择哪个字段？A mtime B size C name 只回答选项字母。\n\nAssistant:","answer":"A"}
+{"prompt":"User: 用户要在材料中找包含关键词的行，应调用哪类工具？A 压缩 B 删除 C 搜索 只回答选项字母。\n\nAssistant:","answer":"C"}

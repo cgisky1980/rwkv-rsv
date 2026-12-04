@@ -69,7 +69,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         truth.push(toks[base + prompt - 1..base + prompt + tail].to_vec());
     }
     let t0 = Instant::now();
-    let _ = model.forward_seq_batch_padded(&mut state, &prompts, 256)?;
+    if let Ok(pad) = std::env::var("TF_CHUNK_PAD") {
+        model.forward_seq_batch_chunk(&mut state, &prompts, pad.parse()?)?;
+    } else {
+        model.forward_seq_batch_padded(&mut state, &prompts, 256)?;
+    }
 
     let mut feed: Vec<Vec<u32>> = truth.iter().map(|t| vec![t[0]]).collect();
     let (mut ce_sum, mut n, mut top1_ok) = (0.0f64, 0usize, 0usize);

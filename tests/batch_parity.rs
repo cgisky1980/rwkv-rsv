@@ -131,6 +131,38 @@ fn try_load() -> Option<(GpuModel, Tokenizer)> {
     try_load_kind(detect_backend())
 }
 
+#[test]
+fn state_only_chunks_match_logits_and_recurrent_state() {
+    let _guard = gpu_lock();
+    let Some((mut model, _)) = try_load() else {
+        return;
+    };
+    let mut state = model.create_state().unwrap();
+    let prefix: Vec<u32> = (1..=128).collect();
+    let suffix: Vec<u32> = (129..=256).collect();
+    let mut baseline = Vec::new();
+    for state_only in [false, true, true, false] {
+        model.reset_state_of(&state).unwrap();
+        if state_only {
+            model.advance_seq_with_state(&mut state, &prefix).unwrap();
+        } else {
+            model.forward_seq_with_state(&mut state, &prefix).unwrap();
+        }
+        let after_prefix = model.state_back(&state).unwrap();
+        let logits = model.forward_seq_with_state(&mut state, &suffix).unwrap();
+        let observed: Vec<_> = after_prefix
+            .into_iter()
+            .chain(logits)
+            .map(f32::to_bits)
+            .collect();
+        if baseline.is_empty() {
+            baseline = observed;
+        } else {
+            assert!(baseline == observed, "chunk state or final logits diverged");
+        }
+    }
+}
+
 /// 每槽 prompt（去掉末 token，末 token 作为解码种子，与基准 example 同形）。
 fn prompts(tokenizer: &Tokenizer) -> (Vec<Vec<u32>>, Vec<u32>) {
     let mut batch = Vec::with_capacity(SLOTS);
