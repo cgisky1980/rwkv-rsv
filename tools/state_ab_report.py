@@ -4,24 +4,29 @@
 # ///
 """`examples/state_ab` 输出（NDJSON）的配对报告。
 
-口径（与计划 §7.2 对齐）：
-- 每条输入每个臂保留首次原文；`--gold` 提供期望（`kind` 或 `text`）时另算严格正确率；
-- 决策类输入按 JSON 可解析 + `kind` 匹配计分；聊天类输入按归一化文本匹配计分；
-- 与 `--reference` 臂（默认 zero）逐条配对：文本一致率、首 token 一致率、赢/输；
+口径（计划 §7.2）：
+- 每条输入每个臂保留**首次原文**；
+- `first_valid`：原文严格 JSON（Decision）或严格情绪行（chat）；
+- `repaired_valid`：去掉 Markdown 围栏后重新解析；
+- `host_*`：按宿主 `validateDecision` 的确定性规则（补齐 steps/query、URL 规范化、
+  候选 ID 校验）后的最终 kind 与是否与金标准一致；
+- 与 `--reference` 臂逐条配对（文本/首 token 一致率）；
 - 时延只报分位数，不混入质量结论。
 
 用法：
-  uv run tools/state_ab_report.py --in ab.ndjson --out report.json [--gold gold.jsonl]
-                                  [--reference zero]
+  uv run tools/state_ab_report.py --in ab.ndjson --out report.json --gold eval/dev.jsonl
 """
 
 import argparse
 import json
 import re
-import statistics
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+KINDS = ["qa", "vision", "search", "desktop", "navigate", "delegate",
+         "followup", "projects", "tasks", "clarify"]
+EMOTIONS = ("neutral", "happy", "concerned", "curious", "calm")
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -42,14 +47,93 @@ def pct(values: list[float], q: float) -> float | None:
     return values[pos]
 
 
-def parse_decision(text: str) -> dict | None:
-    raw = text.strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+def strip_fences(text: str) -> str:
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I)
+
+
+def parse_json(text: str) -> dict | None:
     try:
-        value = json.loads(raw)
+        value = json.loads(text)
     except Exception:
         return None
     return value if isinstance(value, dict) else None
+
+
+def normalize_url(raw: str | None, request: str) -> str | None:
+    candidate = raw.strip() if isinstance(raw, str) else ""
+    explicit = re.search(r"https?://[^\s，。！？、“”<>]+", request or "", re.I)
+    if explicit:
+        candidate = explicit.group(0)
+    if (not candidate or candidate == "百度") and "百度" in (request or ""):
+        candidate = "www.baidu.com"
+    if re.match(r"^(?:[\w-]+\.)+[a-z]{2,}(?=[:/?#]|$)", candidate, re.I):
+        candidate = "https://" + candidate
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(candidate)
+        if parsed.scheme in ("http", "https") and not parsed.username and not parsed.password:
+            return candidate
+    except Exception:
+        return None
+    return None
+
+
+def host_validate(value: dict | None, request: str, snapshot: dict) -> dict | None:
+    """镜像宿主 validateDecision 的确定性部分；失败返回 None。"""
+    if not isinstance(value, dict) or value.get("kind") not in KINDS:
+        return None
+    value = dict(value)
+    kind = value["kind"]
+    if "steps" not in value and kind in ("qa", "search", "clarify"):
+        value["steps"] = []
+    steps = value.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, str) and s.strip() for s in steps):
+        return None
+    if kind == "search":
+        query = value.get("query")
+        value["query"] = (query.strip() if isinstance(query, str) else "") or (request or "").strip()
+    for key in ("projectId", "workbenchId", "taskId", "url", "question", "query"):
+        if key in value and (not isinstance(value[key], str) or not value[key].strip()):
+            return None
+    if kind == "clarify" and not value.get("question"):
+        return None
+    if kind == "navigate":
+        target = normalize_url(value.get("url"), request)
+        if not target:
+            return {"kind": "clarify", "steps": [], "question": "要打开哪个网址？请发我完整链接。"}
+        value["url"] = target
+    projects = {p.get("id") for p in snapshot.get("projects", [])}
+    workbenches = {w.get("id") for w in snapshot.get("workbenches", [])} | {"tasks"}
+    tasks = {t.get("id"): t for t in snapshot.get("tasks", [])}
+    if value.get("projectId") and value["projectId"] not in projects:
+        return None
+    if value.get("workbenchId") and value["workbenchId"] not in workbenches:
+        return None
+    if value.get("taskId"):
+        task = tasks.get(value["taskId"])
+        if task is None or (value.get("projectId") and task.get("projectId") != value["projectId"]):
+            return None
+    return value
+
+
+def validate_chat(text: str) -> list[tuple[str, str]]:
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^\[(neutral|happy|concerned|curious|calm)\]\s*(.+)$", line, re.I)
+        if not match:
+            raise ValueError("bad line")
+        lines.append((match.group(1).lower(), match.group(2).strip()))
+    if not lines:
+        raise ValueError("empty")
+    return lines
+
+
+def normalize_chat(text: str) -> str:
+    text = re.sub(r"\s*(?=\[(?:neutral|happy|concerned|curious|calm)\])", "\n", text, flags=re.I)
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 def norm_text(text: str) -> str:
@@ -76,58 +160,59 @@ def main() -> int:
 
     for arm, per_row in sorted(by_arm.items()):
         arm_report: dict = {"rows": len(per_row)}
-        strict_ok = 0
-        decision_ok = 0
         decision_n = 0
-        text_ok = 0
-        text_n = 0
-        json_valid = 0
-        emitted_n = 0
-        prefill_ms = []
-        decode_ms = []
+        first_json = repaired_json = host_ok = host_kind_ok = 0
+        chat_n = 0
+        raw_fmt = norm_fmt = text_ok = 0
+        prefill_ms, decode_ms = [], []
         for row_id, row in per_row.items():
-            emitted_n += 1
             prefill_ms.append(row.get("prefill_ms", 0))
             decode_ms.append(row.get("decode_ms", 0))
             g = gold.get(row_id)
-            if g is not None:
-                if "kind" in g:
-                    decision_n += 1
-                    parsed = parse_decision(row.get("text", ""))
-                    if parsed is not None:
-                        json_valid += 1
-                        if parsed.get("kind") == g["kind"]:
-                            decision_ok += 1
-                elif "text" in g:
-                    text_n += 1
-                    if norm_text(g["text"]) == norm_text(row.get("text", "")):
-                        text_ok += 1
-                if "kind" in g or "text" in g:
-                    same_kind = True
-                    if "kind" in g:
-                        parsed = parse_decision(row.get("text", ""))
-                        same_kind = parsed is not None and parsed.get("kind") == g["kind"]
-                    else:
-                        same_kind = norm_text(row.get("text", "")) == norm_text(g["text"])
-                    strict_ok += 1 if same_kind else 0
-        arm_report["json_valid_rate"] = round(json_valid / decision_n, 4) if decision_n else None
-        arm_report["decision_kind_accuracy"] = round(decision_ok / decision_n, 4) if decision_n else None
-        arm_report["chat_text_accuracy"] = round(text_ok / text_n, 4) if text_n else None
-        arm_report["strict_accuracy"] = (
-            round(strict_ok / (decision_n + text_n), 4) if decision_n + text_n else None
-        )
-        arm_report["prefill_ms"] = {
-            "p50": pct(prefill_ms, 0.5),
-            "p95": pct(prefill_ms, 0.95),
-        }
-        arm_report["decode_ms"] = {
-            "p50": pct(decode_ms, 0.5),
-            "p95": pct(decode_ms, 0.95),
-        }
+            if not g:
+                continue
+            text = row.get("text", "")
+            if "kind" in g:
+                decision_n += 1
+                raw = parse_json(text.strip())
+                if raw is not None:
+                    first_json += 1
+                repaired = parse_json(strip_fences(text))
+                if repaired is not None:
+                    repaired_json += 1
+                host = host_validate(repaired, g.get("request", ""), g.get("snapshot", {}))
+                if host is not None:
+                    if host.get("kind") == g["kind"]:
+                        host_kind_ok += 1
+                        host_ok += 1
+            elif "text" in g:
+                chat_n += 1
+                try:
+                    validate_chat(text)
+                    raw_fmt += 1
+                except Exception:
+                    pass
+                try:
+                    validate_chat(normalize_chat(text))
+                    norm_fmt += 1
+                except Exception:
+                    pass
+                if norm_text(g["text"]) == norm_text(text):
+                    text_ok += 1
+        denom = decision_n or 1
+        arm_report["first_json_valid_rate"] = round(first_json / denom, 4) if decision_n else None
+        arm_report["repaired_json_valid_rate"] = round(repaired_json / denom, 4) if decision_n else None
+        arm_report["host_kind_accuracy"] = round(host_kind_ok / denom, 4) if decision_n else None
+        arm_report["host_ok_rate"] = round(host_ok / denom, 4) if decision_n else None
+        arm_report["chat_first_format_rate"] = round(raw_fmt / chat_n, 4) if chat_n else None
+        arm_report["chat_normalized_format_rate"] = round(norm_fmt / chat_n, 4) if chat_n else None
+        arm_report["chat_text_exact_rate"] = round(text_ok / chat_n, 4) if chat_n else None
+        arm_report["decision_rows"] = decision_n
+        arm_report["chat_rows"] = chat_n
+        arm_report["prefill_ms"] = {"p50": pct(prefill_ms, 0.5), "p95": pct(prefill_ms, 0.95)}
+        arm_report["decode_ms"] = {"p50": pct(decode_ms, 0.5), "p95": pct(decode_ms, 0.95)}
         if arm != args.reference:
-            same_text = 0
-            same_first = 0
-            paired = 0
+            same_text = same_first = paired = 0
             for row_id, row in per_row.items():
                 other = ref.get(row_id)
                 if other is None:
