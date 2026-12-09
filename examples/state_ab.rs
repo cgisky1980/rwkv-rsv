@@ -50,6 +50,12 @@ struct OutRow {
     /// 宿主式修复轮（首轮解析失败后带校验错误重发一次）的输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     repaired_text: Option<String>,
+    /// 停止原因：eos（token 0 或单 token 标记）/ stop（ChatML 边界串）/ max。
+    stop_reason: String,
+    /// 触发停止的 token（stop 串命中时为该步采样 token）。
+    stop_token: Option<u32>,
+    /// 生成 token 数（含触发 EOS 的 0，不含 stop 串命中后的截断步）。
+    generated_tokens: usize,
 }
 
 struct Arm {
@@ -69,8 +75,50 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap_or(0)
 }
 
+/// 首个括号配平且 JSON 解析通过的对象结束字节位（与桌面 `rwkv_llm.rs` 同口径）。
+fn first_json_object_end(text: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(rel) = text[search..].find('{') {
+        let start = search + rel;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in text[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = start + offset + ch.len_utf8();
+                        if serde_json::from_str::<serde_json::Value>(&text[start..end]).is_ok() {
+                            return Some(end);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        search = start + 1;
+    }
+    None
+}
+
 fn eos_ids(tokenizer: &Tokenizer) -> Vec<u32> {
-    let mut ids = Vec::new();
+    // token 0 是训练器词表的 `<EOD>`（vocab.json 从 1 开始，0 位为空字节），
+    // 采样命中即文档结束；与桌面 `rwkv_llm.rs` 的 EOS 口径保持一致。
+    let mut ids = vec![0u32];
     for marker in ["<|end|>", "<|endoftext|>"] {
         if let Ok(encoded) = tokenizer.encode(marker.as_bytes())
             && encoded.len() == 1
@@ -135,9 +183,12 @@ struct Decoded {
     picked: Vec<u32>,
     prefill_ms: u64,
     decode_ms: u64,
+    stop_reason: &'static str,
+    stop_token: Option<u32>,
 }
 
 /// 复位到该臂的起步态后贪心解码一条。
+#[allow(clippy::too_many_arguments)]
 fn reset_and_decode(
     model: &mut rwkv_rsv::gpu_model::GpuModel,
     arm: &mut Arm,
@@ -146,6 +197,7 @@ fn reset_and_decode(
     max_tokens: usize,
     stop_ids: &[u32],
     stop_strings: &[String],
+    json_stop: bool,
 ) -> Result<Decoded, Box<dyn Error>> {
     let started = Instant::now();
     match &arm.flat {
@@ -159,9 +211,13 @@ fn reset_and_decode(
     let decode_started = Instant::now();
     let mut picked: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut text = String::new();
+    let mut stop_reason = "max";
+    let mut stop_token = None;
     for _ in 0..max_tokens {
         let token = argmax(&logits);
         if stop_ids.contains(&token) {
+            stop_reason = "eos";
+            stop_token = Some(token);
             break;
         }
         picked.push(token);
@@ -172,6 +228,16 @@ fn reset_and_decode(
             .min()
         {
             text.truncate(pos);
+            stop_reason = "stop";
+            stop_token = Some(token);
+            break;
+        }
+        if json_stop
+            && let Some(end) = first_json_object_end(&text)
+        {
+            text.truncate(end);
+            stop_reason = "json";
+            stop_token = Some(token);
             break;
         }
         logits = model.forward_with_state(&mut arm.state, &[token])?;
@@ -182,6 +248,8 @@ fn reset_and_decode(
         picked,
         prefill_ms,
         decode_ms,
+        stop_reason,
+        stop_token,
     })
 }
 
@@ -252,6 +320,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut writer = BufWriter::new(std::fs::File::create(&out_path)?);
     let repair_enabled = std::env::var("REPAIR").is_ok_and(|v| v == "1");
+    let json_stop = std::env::var("JSON_STOP").is_ok_and(|v| v == "1");
     let mut processed = 0usize;
     for line in std::io::BufReader::new(std::fs::File::open(&data_path)?).lines() {
         let line = line?;
@@ -273,6 +342,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 max_tokens,
                 &stop_ids,
                 &stop_strings,
+                json_stop,
             )?;
             let mut repaired_text = None;
             if repair_enabled
@@ -290,6 +360,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         max_tokens,
                         &stop_ids,
                         &stop_strings,
+                        json_stop,
                     )?;
                     repaired_text = Some(repaired.text);
                 }
@@ -307,6 +378,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     prefill_ms: decoded.prefill_ms,
                     decode_ms: decoded.decode_ms,
                     repaired_text,
+                    stop_reason: decoded.stop_reason.to_string(),
+                    stop_token: decoded.stop_token,
+                    generated_tokens: decoded.picked.len(),
                 },
             )?;
             writer.write_all(b"\n")?;
