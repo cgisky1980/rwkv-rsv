@@ -75,46 +75,6 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap_or(0)
 }
 
-/// 首个括号配平且 JSON 解析通过的对象结束字节位（与桌面 `rwkv_llm.rs` 同口径）。
-fn first_json_object_end(text: &str) -> Option<usize> {
-    let mut search = 0;
-    while let Some(rel) = text[search..].find('{') {
-        let start = search + rel;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        for (offset, ch) in text[start..].char_indices() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_string = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let end = start + offset + ch.len_utf8();
-                        if serde_json::from_str::<serde_json::Value>(&text[start..end]).is_ok() {
-                            return Some(end);
-                        }
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        search = start + 1;
-    }
-    None
-}
-
 fn eos_ids(tokenizer: &Tokenizer) -> Vec<u32> {
     // token 0 是训练器词表的 `<EOD>`（vocab.json 从 1 开始，0 位为空字节），
     // 采样命中即文档结束；与桌面 `rwkv_llm.rs` 的 EOS 口径保持一致。
@@ -197,7 +157,6 @@ fn reset_and_decode(
     max_tokens: usize,
     stop_ids: &[u32],
     stop_strings: &[String],
-    json_stop: bool,
 ) -> Result<Decoded, Box<dyn Error>> {
     let started = Instant::now();
     match &arm.flat {
@@ -229,14 +188,6 @@ fn reset_and_decode(
         {
             text.truncate(pos);
             stop_reason = "stop";
-            stop_token = Some(token);
-            break;
-        }
-        if json_stop
-            && let Some(end) = first_json_object_end(&text)
-        {
-            text.truncate(end);
-            stop_reason = "json";
             stop_token = Some(token);
             break;
         }
@@ -320,7 +271,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut writer = BufWriter::new(std::fs::File::create(&out_path)?);
     let repair_enabled = std::env::var("REPAIR").is_ok_and(|v| v == "1");
-    let json_stop = std::env::var("JSON_STOP").is_ok_and(|v| v == "1");
     let mut processed = 0usize;
     for line in std::io::BufReader::new(std::fs::File::open(&data_path)?).lines() {
         let line = line?;
@@ -342,7 +292,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 max_tokens,
                 &stop_ids,
                 &stop_strings,
-                json_stop,
             )?;
             let mut repaired_text = None;
             if repair_enabled
@@ -360,7 +309,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                         max_tokens,
                         &stop_ids,
                         &stop_strings,
-                        json_stop,
                     )?;
                     repaired_text = Some(repaired.text);
                 }
