@@ -8052,6 +8052,15 @@ impl State {
         backend.download_parts(&items)
     }
 
+    /// 复位 `v_first` 快照标志。
+    ///
+    /// `state_load` 之后**必须**在「初始态」场景调用：`v_first` 是 v 残差跨层快照，
+    /// 快照态（会话恢复）应保留标志继续用；而零态/模式 state 这类初始态必须让
+    /// 首 token 重新快照当前 v，否则会沿用上一任务的旧 v。
+    pub fn reset_v_first_flag(&mut self) {
+        self.v_first_set = false;
+    }
+
     /// 从 CPU 数据回灌整态（与 `back` 布局一一对应）。
     pub fn load(
         &self,
