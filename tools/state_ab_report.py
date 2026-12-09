@@ -159,18 +159,38 @@ def validate_chat(text: str) -> list[tuple[str, str]]:
         line = line.strip()
         if not line:
             continue
-        match = re.match(r"^\[(neutral|happy|concerned|curious|calm)\]\s*(.+)$", line, re.I)
+        match = re.match(
+            r"^(.+?)\s*\[(neutral|happy|concerned|curious|calm)\]\s*$", line, re.I
+        )
         if not match:
             raise ValueError("bad line")
-        lines.append((match.group(1).lower(), match.group(2).strip()))
+        sentence = match.group(1).strip()
+        if not sentence or re.search(
+            r"\[(?:neutral|happy|concerned|curious|calm)\]", sentence, re.I
+        ):
+            raise ValueError("bad line")
+        lines.append((match.group(2).lower(), sentence))
     if not lines:
         raise ValueError("empty")
     return lines
 
 
 def normalize_chat(text: str) -> str:
-    text = re.sub(r"\s*(?=\[(?:neutral|happy|concerned|curious|calm)\])", "\n", text, flags=re.I)
-    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+    """把旧的行首标签移到句末，便于按句末协议统计格式率。"""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(
+            r"^\[(neutral|happy|concerned|curious|calm)\]\s*(.+)$", line, re.I
+        )
+        if match and not re.search(
+            r"\[(?:neutral|happy|concerned|curious|calm)\]\s*$", match.group(2), re.I
+        ):
+            line = f"{match.group(2).strip()}[{match.group(1).lower()}]"
+        out.append(line)
+    return "\n".join(out)
 
 
 def norm_text(text: str) -> str:
