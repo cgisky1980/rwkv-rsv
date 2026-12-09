@@ -110,11 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         model.state_load(&mode_state, &loaded.flat)?;
         let mode_flat = model.state_back(&mode_state)?;
         let load_back_diff = max_abs_diff(&loaded.flat, &mode_flat);
-        let max_abs = loaded
-            .flat
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0f32, f32::max);
+        let max_abs = loaded.flat.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         let f16_ulp_bound = max_abs * 2f32.powi(-10);
 
         mode_state.reset_v_first_flag();

@@ -1,10 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "safetensors", "torch"]
-# [[tool.uv.index]]
-# name = "pytorch-cu124"
-# url = "https://download.pytorch.org/whl/cu124"
-# priority = "explicit"
 # ///
 """训练器 state 导出（.pth，BF16 [H,V,K]）→ rwkv-rsv 模式 state（.safetensors，F32）。
 
