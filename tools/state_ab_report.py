@@ -232,6 +232,9 @@ def main() -> int:
         lang_stats: dict[str, dict[str, int]] = defaultdict(
             lambda: {"rows": 0, "first_json": 0, "host_ok": 0, "kind_ok": 0}
         )
+        chat_lang_stats: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"rows": 0, "format": 0, "text": 0}
+        )
         for row_id, row in per_row.items():
             prefill_ms.append(row.get("prefill_ms", 0))
             decode_ms.append(row.get("decode_ms", 0))
@@ -292,9 +295,12 @@ def main() -> int:
                         lang_stats[lang]["kind_ok"] += 1
             elif "text" in g:
                 chat_n += 1
+                lang = (index.get(row_id) or {}).get("language", "unknown")
+                chat_lang_stats[lang]["rows"] += 1
                 try:
                     validate_chat(text)
                     raw_fmt += 1
+                    chat_lang_stats[lang]["format"] += 1
                 except Exception:
                     pass
                 try:
@@ -304,6 +310,7 @@ def main() -> int:
                     pass
                 if norm_text(g["text"]) == norm_text(text):
                     text_ok += 1
+                    chat_lang_stats[lang]["text"] += 1
         denom = decision_n or 1
         arm_report["first_json_valid_rate"] = round(first_json / denom, 4) if decision_n else None
         arm_report["normalized_json_valid_rate"] = (
@@ -349,6 +356,19 @@ def main() -> int:
                 }
                 for lang, stat in sorted(lang_stats.items())
             }
+            if chat_lang_stats:
+                arm_report["by_language_chat"] = {
+                    lang: {
+                        "rows": stat["rows"],
+                        "format_rate": (
+                            round(stat["format"] / stat["rows"], 4) if stat["rows"] else None
+                        ),
+                        "text_exact_rate": (
+                            round(stat["text"] / stat["rows"], 4) if stat["rows"] else None
+                        ),
+                    }
+                    for lang, stat in sorted(chat_lang_stats.items())
+                }
         if arm != args.reference:
             same_text = same_first = paired = 0
             for row_id, row in per_row.items():
