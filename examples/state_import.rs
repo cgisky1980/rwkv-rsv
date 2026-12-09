@@ -9,6 +9,8 @@
 //! - `TOKENS`（可选）逗号分隔 token id，替代 PROMPT 分词（跨栈对齐时用）；
 //! - `LOGITS_OUT`（可选）前缀：把零态/模式态最后位置 logits 写成 F32 原始数组
 //!   （`<前缀>-zero.f32` / `<前缀>-mode.f32`，训练端探针对照用）；
+//! - `LOGITS_ALL=1`（可选）另写逐位置 logits `<前缀>-zero-all.f32` /
+//!   `<前缀>-mode-all.f32`（扁平 [T, vocab]，T ≤ 8）；
 //! - `VOCAB_SHA256` / `BASE_MODEL_SHA256`（可选）跳过重新计算。
 //!
 //! 输出 JSON 报告（stdout）：往返 max_diff、零态/模式态 logits 最大差、首 token top-5。
@@ -108,6 +110,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let zero_logits = model.forward_seq_with_state(&mut zero_state, &tokens)?;
     if let Ok(prefix) = std::env::var("LOGITS_OUT") {
         write_logits(&prefix, "zero", &zero_logits)?;
+        if std::env::var("LOGITS_ALL").is_ok_and(|v| v == "1") {
+            let mut all_state = model.create_state()?;
+            let all = model.forward_seq_logits_with_state(&mut all_state, &tokens)?;
+            write_logits(&prefix, "zero-all", &all)?;
+        }
     }
     restored.reset_v_first_flag();
     let restored_logits = model.forward_seq_with_state(&mut restored, &tokens)?;
@@ -141,6 +148,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mode_logits = model.forward_seq_with_state(&mut mode_state, &tokens)?;
         if let Ok(prefix) = std::env::var("LOGITS_OUT") {
             write_logits(&prefix, "mode", &mode_logits)?;
+            if std::env::var("LOGITS_ALL").is_ok_and(|v| v == "1") {
+                let mut all_state = model.create_state()?;
+                model.state_load(&all_state, &loaded.flat)?;
+                all_state.reset_v_first_flag();
+                let all = model.forward_seq_logits_with_state(&mut all_state, &tokens)?;
+                write_logits(&prefix, "mode-all", &all)?;
+            }
         }
         let zero_vs_mode_logits_diff = max_abs_diff(&zero_logits, &mode_logits);
         let zero_top = top_k(&zero_logits, 5);

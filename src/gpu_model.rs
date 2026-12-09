@@ -263,6 +263,8 @@ enum SeqBufSlot {
 enum SeqOutput {
     Last,
     Verify,
+    /// 验证同款全 T 行 head，但返回逐位置 logits（对齐用，T ≤ 8）。
+    VerifyLogits,
     StateOnly,
 }
 
@@ -5144,6 +5146,18 @@ impl GpuModel {
         Ok(picks)
     }
 
+    /// **逐位置 logits**（训练端数值对齐用）：返回扁平 `[T, vocab]` F32。
+    ///
+    /// 与验证前向共用同一 kernel 序列（T ≤ 8）；`state` 同样被推进到序列末尾。
+    pub fn forward_seq_logits_with_state(
+        &mut self,
+        state: &mut State,
+        tokens: &[u32],
+    ) -> R<Vec<f32>> {
+        let (logits, _) = self.forward_seq_impl(state, tokens, SeqOutput::VerifyLogits)?;
+        Ok(logits)
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Advance the recurrent state through a nonempty chunk without producing logits.
     pub fn advance_seq_with_state(&mut self, state: &mut State, tokens: &[u32]) -> R<()> {
@@ -5157,7 +5171,8 @@ impl GpuModel {
         tokens: &[u32],
         output: SeqOutput,
     ) -> R<(Vec<f32>, Vec<u32>)> {
-        let verify = output == SeqOutput::Verify;
+        let verify = matches!(output, SeqOutput::Verify | SeqOutput::VerifyLogits);
+        let want_all_logits = output == SeqOutput::VerifyLogits;
         let t = tokens.len();
         assert!(t >= 1, "forward_seq requires at least 1 token");
         let (c, n, vocab) = (self.config.n_embd, self.config.head_size, self.config.vocab);
@@ -5233,7 +5248,7 @@ impl GpuModel {
         let arm = graph_arm_epoch() & 0xF;
         let output_key = match output {
             SeqOutput::Last => 0,
-            SeqOutput::Verify => 1usize << 40,
+            SeqOutput::Verify | SeqOutput::VerifyLogits => 1usize << 40,
             SeqOutput::StateOnly => 1usize << 43,
         };
         let gkey = t | output_key | ((state.uid() as usize & 0xFFFF) << 44) | (arm << 60);
@@ -5348,22 +5363,26 @@ impl GpuModel {
             log::info!("[FS] y_g16[0..4] = {:?}", &yg16[..4]);
         }
 
-        // 返回最后 token 的 logits / 逐位置 picks（先下载，再归还 seq_bufs）
+        // 返回最后 token 的 logits / 逐位置 picks / 逐位置 logits（先下载，再归还 seq_bufs）
         let (last_logits, picks) = if verify {
             let logits_t = sb.logits_t.ok_or("verify: logits_t 未分配")?;
             let all = self.backend.download(logits_t)?;
-            let mut picks = Vec::with_capacity(t);
-            for row in 0..t {
-                let lg = &all[row * vocab..(row + 1) * vocab];
-                let mut best = 0usize;
-                for i in 1..lg.len() {
-                    if lg[i] > lg[best] {
-                        best = i;
+            if want_all_logits {
+                (all, Vec::new())
+            } else {
+                let mut picks = Vec::with_capacity(t);
+                for row in 0..t {
+                    let lg = &all[row * vocab..(row + 1) * vocab];
+                    let mut best = 0usize;
+                    for i in 1..lg.len() {
+                        if lg[i] > lg[best] {
+                            best = i;
+                        }
                     }
+                    picks.push(best as u32);
                 }
-                picks.push(best as u32);
+                (Vec::new(), picks)
             }
-            (Vec::new(), picks)
         } else if output == SeqOutput::StateOnly {
             (Vec::new(), Vec::new())
         } else {
