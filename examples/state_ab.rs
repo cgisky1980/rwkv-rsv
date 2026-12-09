@@ -114,6 +114,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let vocab_text = std::fs::read_to_string(&vocab_path)?;
     let tokenizer = Tokenizer::new(&vocab_text)?;
     let stop_ids = eos_ids(&tokenizer);
+    // 与桌面本地路径同口径的停止串（ChatML 角色块边界）。
+    let stop_strings: Vec<String> = std::env::var("STOP")
+        .unwrap_or_else(|_| {
+            "\n\nUser:,\n\nSystem:,\n\nAssistant:,\n\nInstruction:,\n\nInput:".to_string()
+        })
+        .split(',')
+        .map(|s| s.replace("\\n", "\n"))
+        .collect();
 
     let vocab_sha = match std::env::var("VOCAB_SHA256") {
         Ok(v) => v,
@@ -173,16 +181,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             let prefill_ms = started.elapsed().as_millis() as u64;
             let decode_started = Instant::now();
             let mut picked: Vec<u32> = Vec::with_capacity(max_tokens);
+            let mut text = String::new();
             for _ in 0..max_tokens {
                 let token = argmax(&logits);
                 if stop_ids.contains(&token) {
                     break;
                 }
                 picked.push(token);
+                text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
+                if let Some(pos) = stop_strings
+                    .iter()
+                    .filter_map(|stop| text.find(stop.as_str()))
+                    .min()
+                {
+                    text.truncate(pos);
+                    break;
+                }
                 logits = model.forward_with_state(&mut arm.state, &[token])?;
             }
             let decode_ms = decode_started.elapsed().as_millis() as u64;
-            let text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
             serde_json::to_writer(
                 &mut writer,
                 &OutRow {
