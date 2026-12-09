@@ -245,9 +245,7 @@ fn reset_and_decode(
         text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
         // 对象边界优先于 stop 串：与桌面 `post_sample` 同序，避免对象后正文里的
         // 空行/角色标记先截断、把 JSON 尾巴留在文本里。
-        if json_stop
-            && let Some(end) = first_json_object_end(&text)
-        {
+        if json_stop && let Some(end) = first_json_object_end(&text) {
             text.truncate(end);
             stop_reason = "json";
             stop_token = Some(token);
