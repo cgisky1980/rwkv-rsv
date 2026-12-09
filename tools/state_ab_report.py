@@ -12,6 +12,9 @@
   （`REPAIR=1` 产出 `repaired_text`）；
 - `host_first_ok_rate`：仅首轮宿主校验通过率；`host_ok_rate` / `host_kind_accuracy`
   为首轮 + 修复轮后的**最终**宿主结果；
+- `strict_semantic_rate`：首次原文即 JSON、kind/steps 齐全、必填字段
+  （search.query / clarify.question / navigate.url / followup.taskId）由模型
+  自己给出，再经宿主校验且 kind 与 gold 一致的比例——不把宿主补字段算作语义正确；
 - `host_*` 规则：按宿主 `validateDecision` 的确定性规则（补齐 steps/query、URL 规范化、
   候选 ID 校验）判定；
 - 与 `--reference` 臂逐条配对（文本/首 token 一致率）；
@@ -224,13 +227,13 @@ def main() -> int:
         decision_n = 0
         first_json = normalized_json = contained_json = 0
         repair_round = repair_json = 0
-        host_first_ok = host_ok = host_kind_ok = 0
+        host_first_ok = host_ok = host_kind_ok = semantic_ok = 0
         contained_host_ok = contained_final_host_ok = 0
         chat_n = 0
         raw_fmt = norm_fmt = text_ok = 0
         prefill_ms, decode_ms, ttft_ms = [], [], []
         lang_stats: dict[str, dict[str, int]] = defaultdict(
-            lambda: {"rows": 0, "first_json": 0, "host_ok": 0, "kind_ok": 0}
+            lambda: {"rows": 0, "first_json": 0, "host_ok": 0, "kind_ok": 0, "semantic_ok": 0}
         )
         chat_lang_stats: dict[str, dict[str, int]] = defaultdict(
             lambda: {"rows": 0, "format": 0, "text": 0}
@@ -257,6 +260,30 @@ def main() -> int:
                 host = host_validate(normalized, g.get("request", ""), g.get("snapshot", {}))
                 if host is not None:
                     host_first_ok += 1
+                # 严格语义口径：首次原文必须是 JSON，kind/steps 齐全，
+                # 且 search.query、clarify.question、navigate.url、followup.taskId
+                # 由模型自己给出（不依赖宿主补字段/把 navigate 修成 clarify），
+                # 再经同一宿主校验且 kind 与 gold 一致。
+                semantic = None
+                if raw is not None:
+                    kind = raw.get("kind")
+                    complete = kind in KINDS and isinstance(raw.get("steps"), list)
+                    if complete and kind == "search":
+                        complete = isinstance(raw.get("query"), str) and bool(raw["query"].strip())
+                    elif complete and kind == "clarify":
+                        complete = isinstance(raw.get("question"), str) and bool(raw["question"].strip())
+                    elif complete and kind == "navigate":
+                        complete = (
+                            isinstance(raw.get("url"), str)
+                            and normalize_url(raw["url"], g.get("request", "")) is not None
+                        )
+                    elif complete and kind == "followup":
+                        complete = isinstance(raw.get("taskId"), str) and bool(raw["taskId"].strip())
+                    if complete:
+                        semantic = host_validate(raw, g.get("request", ""), g.get("snapshot", {}))
+                if semantic is not None and semantic.get("kind") == g["kind"]:
+                    semantic_ok += 1
+                    lang_stats[lang]["semantic_ok"] += 1
                 repaired_text = row.get("repaired_text")
                 contained = first_json_object(text)
                 contained_final = None
@@ -332,6 +359,7 @@ def main() -> int:
         )
         arm_report["host_kind_accuracy"] = round(host_kind_ok / denom, 4) if decision_n else None
         arm_report["host_ok_rate"] = round(host_ok / denom, 4) if decision_n else None
+        arm_report["strict_semantic_rate"] = round(semantic_ok / denom, 4) if decision_n else None
         arm_report["chat_first_format_rate"] = round(raw_fmt / chat_n, 4) if chat_n else None
         arm_report["chat_normalized_format_rate"] = round(norm_fmt / chat_n, 4) if chat_n else None
         arm_report["chat_text_exact_rate"] = round(text_ok / chat_n, 4) if chat_n else None
@@ -352,6 +380,9 @@ def main() -> int:
                     ),
                     "host_kind_accuracy": (
                         round(stat["kind_ok"] / stat["rows"], 4) if stat["rows"] else None
+                    ),
+                    "strict_semantic_rate": (
+                        round(stat["semantic_ok"] / stat["rows"], 4) if stat["rows"] else None
                     ),
                 }
                 for lang, stat in sorted(lang_stats.items())
