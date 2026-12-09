@@ -47,6 +47,9 @@ struct OutRow {
     first_token: Option<u32>,
     prefill_ms: u64,
     decode_ms: u64,
+    /// 宿主式修复轮（首轮解析失败后带校验错误重发一次）的输出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repaired_text: Option<String>,
 }
 
 struct Arm {
@@ -89,6 +92,97 @@ fn parse_arms(raw: &str) -> Vec<(String, Option<String>)> {
             None => (spec.to_string(), Some(spec.to_string())),
         })
         .collect()
+}
+
+/// 与宿主 `parseDecision` 同口径的围栏清理（`^\`\`\`(?:json)?\s*|\s*\`\`\`$`）。
+fn strip_fences(text: &str) -> String {
+    let mut value = text.trim();
+    if let Some(rest) = value.strip_prefix("```") {
+        let rest = rest.strip_prefix("json").unwrap_or(rest);
+        value = rest.trim_start();
+    }
+    if let Some(rest) = value.strip_suffix("```") {
+        value = rest.trim_end();
+    }
+    value.to_string()
+}
+
+/// 宿主修复轮 prompt：system 追加固定提示，user 换成 `{input, validationError}`。
+fn build_repair_prompt(prompt: &str, error: &str) -> Option<String> {
+    let user_marker = "\n\nUser: ";
+    let assistant_marker = "\n\nAssistant: ";
+    let user_pos = prompt.find(user_marker)?;
+    let assistant_pos = prompt.rfind(assistant_marker)?;
+    if assistant_pos <= user_pos {
+        return None;
+    }
+    let system = prompt.get("System: ".len()..user_pos)?;
+    let user_text = &prompt[user_pos + user_marker.len()..assistant_pos];
+    let input: serde_json::Value = serde_json::from_str(user_text).ok()?;
+    let payload = serde_json::json!({
+        "input": input,
+        "validationError": error,
+    });
+    Some(format!(
+        "System: {system}\n上一次输出未通过校验。根据原始请求重新生成一条符合契约的调度结果。\n\nUser: {}\n\nAssistant: ",
+        serde_json::to_string(&payload).ok()?
+    ))
+}
+
+/// 一条贪心解码结果（首次/修复轮共用）。
+struct Decoded {
+    text: String,
+    picked: Vec<u32>,
+    prefill_ms: u64,
+    decode_ms: u64,
+}
+
+/// 复位到该臂的起步态后贪心解码一条。
+fn reset_and_decode(
+    model: &mut rwkv_rsv::gpu_model::GpuModel,
+    arm: &mut Arm,
+    tokenizer: &Tokenizer,
+    tokens: &[u32],
+    max_tokens: usize,
+    stop_ids: &[u32],
+    stop_strings: &[String],
+) -> Result<Decoded, Box<dyn Error>> {
+    let started = Instant::now();
+    match &arm.flat {
+        Some(flat) => model.state_load(&arm.state, flat)?,
+        None => model.reset_state_of(&arm.state)?,
+    }
+    // 初始态必须复位 v_first 快照标志（快照态语义见 `State::reset_v_first_flag`）。
+    arm.state.reset_v_first_flag();
+    let mut logits = model.forward_seq_with_state(&mut arm.state, tokens)?;
+    let prefill_ms = started.elapsed().as_millis() as u64;
+    let decode_started = Instant::now();
+    let mut picked: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut text = String::new();
+    for _ in 0..max_tokens {
+        let token = argmax(&logits);
+        if stop_ids.contains(&token) {
+            break;
+        }
+        picked.push(token);
+        text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
+        if let Some(pos) = stop_strings
+            .iter()
+            .filter_map(|stop| text.find(stop.as_str()))
+            .min()
+        {
+            text.truncate(pos);
+            break;
+        }
+        logits = model.forward_with_state(&mut arm.state, &[token])?;
+    }
+    let decode_ms = decode_started.elapsed().as_millis() as u64;
+    Ok(Decoded {
+        text,
+        picked,
+        prefill_ms,
+        decode_ms,
+    })
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -157,6 +251,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut writer = BufWriter::new(std::fs::File::create(&out_path)?);
+    let repair_enabled = std::env::var("REPAIR").is_ok_and(|v| v == "1");
     let mut processed = 0usize;
     for line in std::io::BufReader::new(std::fs::File::open(&data_path)?).lines() {
         let line = line?;
@@ -170,36 +265,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let max_tokens = row.max_tokens.unwrap_or(global_max).max(1);
         for arm in arms.iter_mut() {
-            let started = Instant::now();
-            match &arm.flat {
-                Some(flat) => model.state_load(&arm.state, flat)?,
-                None => model.reset_state_of(&arm.state)?,
-            }
-            // 初始态必须复位 v_first 快照标志（快照态语义见 `State::reset_v_first_flag`）。
-            arm.state.reset_v_first_flag();
-            let mut logits = model.forward_seq_with_state(&mut arm.state, &tokens)?;
-            let prefill_ms = started.elapsed().as_millis() as u64;
-            let decode_started = Instant::now();
-            let mut picked: Vec<u32> = Vec::with_capacity(max_tokens);
-            let mut text = String::new();
-            for _ in 0..max_tokens {
-                let token = argmax(&logits);
-                if stop_ids.contains(&token) {
-                    break;
+            let decoded = reset_and_decode(
+                &mut model,
+                arm,
+                &tokenizer,
+                &tokens,
+                max_tokens,
+                &stop_ids,
+                &stop_strings,
+            )?;
+            let mut repaired_text = None;
+            if repair_enabled
+                && serde_json::from_str::<serde_json::Value>(&strip_fences(&decoded.text)).is_err()
+                && let Some(repair_prompt) =
+                    build_repair_prompt(&row.prompt, "回复必须是一个合法的 JSON 对象")
+            {
+                let repair_tokens = tokenizer.encode(repair_prompt.as_bytes())?;
+                if !repair_tokens.is_empty() {
+                    let repaired = reset_and_decode(
+                        &mut model,
+                        arm,
+                        &tokenizer,
+                        &repair_tokens,
+                        max_tokens,
+                        &stop_ids,
+                        &stop_strings,
+                    )?;
+                    repaired_text = Some(repaired.text);
                 }
-                picked.push(token);
-                text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
-                if let Some(pos) = stop_strings
-                    .iter()
-                    .filter_map(|stop| text.find(stop.as_str()))
-                    .min()
-                {
-                    text.truncate(pos);
-                    break;
-                }
-                logits = model.forward_with_state(&mut arm.state, &[token])?;
             }
-            let decode_ms = decode_started.elapsed().as_millis() as u64;
             serde_json::to_writer(
                 &mut writer,
                 &OutRow {
@@ -207,11 +301,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     arm: arm.label.clone(),
                     mode: arm.mode.clone(),
                     state_sha256: arm.sha256.clone(),
-                    text,
-                    token_ids: picked.clone(),
-                    first_token: picked.first().copied(),
-                    prefill_ms,
-                    decode_ms,
+                    text: decoded.text,
+                    token_ids: decoded.picked.clone(),
+                    first_token: decoded.picked.first().copied(),
+                    prefill_ms: decoded.prefill_ms,
+                    decode_ms: decoded.decode_ms,
+                    repaired_text,
                 },
             )?;
             writer.write_all(b"\n")?;

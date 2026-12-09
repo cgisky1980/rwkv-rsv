@@ -6,6 +6,9 @@
 //! - `STATE_PATH`（可选）`states/<mode>.safetensors`；缺省只做零态往返；
 //! - `STATE_MODE`（默认 `dispatch`）期望模式；
 //! - `PROMPT`（默认一条中英混合短句）用于前向对照；
+//! - `TOKENS`（可选）逗号分隔 token id，替代 PROMPT 分词（跨栈对齐时用）；
+//! - `LOGITS_OUT`（可选）前缀：把零态/模式态最后位置 logits 写成 F32 原始数组
+//!   （`<前缀>-zero.f32` / `<前缀>-mode.f32`，训练端探针对照用）；
 //! - `VOCAB_SHA256` / `BASE_MODEL_SHA256`（可选）跳过重新计算。
 //!
 //! 输出 JSON 报告（stdout）：往返 max_diff、零态/模式态 logits 最大差、首 token top-5。
@@ -53,6 +56,17 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+/// 阶段 2 对齐：把最后 token logits 写成 F32 原始数组，供训练端探针比对。
+fn write_logits(prefix: &str, arm: &str, logits: &[f32]) -> Result<(), Box<dyn Error>> {
+    let path = format!("{prefix}-{arm}.f32");
+    let mut bytes = Vec::with_capacity(logits.len() * 4);
+    for value in logits {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(&path, bytes)?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let model_path = std::env::var("MODEL_PATH")?;
     let vocab_path = std::env::var("VOCAB_JSON")?;
@@ -69,7 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let vocab = std::fs::read_to_string(&vocab_path)?;
     let tokenizer = Tokenizer::new(&vocab)?;
-    let tokens = tokenizer.encode(prompt.as_bytes())?;
+    let tokens: Vec<u32> = match std::env::var("TOKENS") {
+        Ok(raw) => raw
+            .split(',')
+            .filter(|piece| !piece.trim().is_empty())
+            .map(|piece| piece.trim().parse::<u32>())
+            .collect::<Result<_, _>>()?,
+        Err(_) => tokenizer.encode(prompt.as_bytes())?,
+    };
     if tokens.is_empty() {
         return Err("prompt 分词为空".into());
     }
@@ -85,6 +106,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // 2) 零态与「往返态」相同 prompt 前向一致（v_first 标志须复位）。
     let mut zero_state = model.create_state()?;
     let zero_logits = model.forward_seq_with_state(&mut zero_state, &tokens)?;
+    if let Ok(prefix) = std::env::var("LOGITS_OUT") {
+        write_logits(&prefix, "zero", &zero_logits)?;
+    }
     restored.reset_v_first_flag();
     let restored_logits = model.forward_seq_with_state(&mut restored, &tokens)?;
     let roundtrip_logits_diff = max_abs_diff(&zero_logits, &restored_logits);
@@ -115,6 +139,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         mode_state.reset_v_first_flag();
         let mode_logits = model.forward_seq_with_state(&mut mode_state, &tokens)?;
+        if let Ok(prefix) = std::env::var("LOGITS_OUT") {
+            write_logits(&prefix, "mode", &mode_logits)?;
+        }
         let zero_vs_mode_logits_diff = max_abs_diff(&zero_logits, &mode_logits);
         let zero_top = top_k(&zero_logits, 5);
         let mode_top = top_k(&mode_logits, 5);
@@ -144,6 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "head_size": dims.head_size,
         },
         "prompt_tokens": tokens.len(),
+        "prompt_token_ids": tokens,
         "roundtrip_max_diff": roundtrip_diff,
         "roundtrip_exact": roundtrip_diff == 0.0,
         "roundtrip_logits_max_diff": roundtrip_logits_diff,

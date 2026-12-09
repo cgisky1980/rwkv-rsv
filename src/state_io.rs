@@ -7,10 +7,14 @@
 //! ```text
 //! for layer in 0..n_layer:
 //!     tmix_x   [C]        = 0
-//!     tmix_rnn [H,N,N]    = transpose(time_state, V↔K)
+//!     tmix_rnn [H,N,N]    = time_state 原样展平（不做 K/V 转置）
 //!     cmix_x   [C]        = 0
 //! v_first [C] = 0
 //! ```
+//!
+//! ★ 2026-12-09 训练端 logits 对照修正：早期版本按 `[H,V,K]→[H,K,V]` 转置写入，
+//! 与训练器前向不一致（21 token 时 delta cosine 仅 0.913、top5 1/5）。改为原样
+//! 展平后，同一 checkpoint 与训练端 logits 对齐到 delta cosine 0.9996、top5 5/5。
 //!
 //! 文件契约（任一不符即拒绝，绝不静默降级）：
 //! - 张量：恰好 `blocks.{i}.att.time_state`（i = 0..n_layer），F32，形状 `[H,N,N]`；
@@ -299,15 +303,9 @@ pub fn load_mode_state(
         let src: &[f32] = bytemuck::cast_slice(view.data());
         let base = layer * per_layer_len(dims);
         let rnn_dst = &mut flat[base + c..base + c + rnn];
-        // 文件 [H,V,K] → rwkv-rsv [H,K,V]：dst[h,k,v] = src[h,v,k]。
-        for hi in 0..h {
-            for v in 0..n {
-                let src_row = hi * n * n + v * n;
-                for k in 0..n {
-                    rnn_dst[hi * n * n + k * n + v] = src[src_row + k];
-                }
-            }
-        }
+        // 文件 [H,V,K] 与 rwkv-rsv 内核 tmix_rnn 的扁平布局一致：原样展平。
+        // 转置假设已被训练端 logits 对照否定（见模块文档与实施记录 §8.7）。
+        rnn_dst.copy_from_slice(src);
     }
 
     Ok(ModeState {
@@ -390,8 +388,9 @@ mod tests {
         p
     }
 
+    /// 文件 [H,V,K] 原样展平（K/V 不转置；方向由训练端 logits 对照确定）。
     #[test]
-    fn loads_and_transposes_time_state_into_flat_layout() {
+    fn loads_time_state_into_flat_layout() {
         let dims = dims();
         let path = temp_path("ok.safetensors");
         let file_values = write_fixture(&path, "dispatch", dims);
@@ -411,13 +410,13 @@ mod tests {
                     .iter()
                     .all(|v| *v == 0.0)
             );
-            // 转置方向：dst[h,k,v] = file[h,v,k]。
+            // 原样映射：flat[h,v,k] = file[h,v,k]。
             for h in 0..dims.n_head {
-                for k in 0..n {
-                    for v in 0..n {
+                for v in 0..n {
+                    for k in 0..n {
                         let file = (layer * 100_000 + h * 1000 + v * 10 + k) as f32;
-                        let got = state.flat[base + c + h * n * n + k * n + v];
-                        assert_eq!(got, file, "layer {layer} h {h} k {k} v {v}");
+                        let got = state.flat[base + c + h * n * n + v * n + k];
+                        assert_eq!(got, file, "layer {layer} h {h} v {v} k {k}");
                     }
                 }
             }
@@ -426,8 +425,13 @@ mod tests {
         assert!(state.flat[dims.n_layer * per..].iter().all(|v| *v == 0.0));
         assert_eq!(state.metadata.mode, "dispatch");
         assert_eq!(state.sha256.len(), 64);
-        // 文件里的原始顺序与转置后不同（非对称夹具证明转置确实发生）。
-        assert_ne!(state.flat[c..c + 2], file_values[..2]);
+        // 非对称夹具：原样展平后与文件逐值一致（首两个值即证明没有转置）。
+        let rnn_start = c;
+        assert_eq!(
+            state.flat[rnn_start..rnn_start + 2],
+            file_values[..2],
+            "state should keep file order"
+        );
     }
 
     #[test]

@@ -7,9 +7,13 @@
 口径（计划 §7.2）：
 - 每条输入每个臂保留**首次原文**；
 - `first_valid`：原文严格 JSON（Decision）或严格情绪行（chat）；
-- `repaired_valid`：去掉 Markdown 围栏后重新解析；
-- `host_*`：按宿主 `validateDecision` 的确定性规则（补齐 steps/query、URL 规范化、
-  候选 ID 校验）后的最终 kind 与是否与金标准一致；
+- `normalized_json_valid_rate`：去掉 Markdown 围栏后重新解析（宿主 parseDecision 同口径）；
+- `repair_round_rate` / `repair_json_valid_rate`：首轮失败后宿主式修复轮触发率与合法率
+  （`REPAIR=1` 产出 `repaired_text`）；
+- `host_first_ok_rate`：仅首轮宿主校验通过率；`host_ok_rate` / `host_kind_accuracy`
+  为首轮 + 修复轮后的**最终**宿主结果；
+- `host_*` 规则：按宿主 `validateDecision` 的确定性规则（补齐 steps/query、URL 规范化、
+  候选 ID 校验）判定；
 - 与 `--reference` 臂逐条配对（文本/首 token 一致率）；
 - 时延只报分位数，不混入质量结论。
 
@@ -57,6 +61,39 @@ def parse_json(text: str) -> dict | None:
     except Exception:
         return None
     return value if isinstance(value, dict) else None
+
+
+def first_json_object(text: str) -> dict | None:
+    """诊断用：取出输出中第一个括号配平的 JSON 对象（不改变宿主口径）。"""
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        value = json.loads(text[start : index + 1])
+                    except Exception:
+                        break
+                    return value if isinstance(value, dict) else None
+        start = text.find("{", start + 1)
+    return None
 
 
 def normalize_url(raw: str | None, request: str) -> str | None:
@@ -161,7 +198,10 @@ def main() -> int:
     for arm, per_row in sorted(by_arm.items()):
         arm_report: dict = {"rows": len(per_row)}
         decision_n = 0
-        first_json = repaired_json = host_ok = host_kind_ok = 0
+        first_json = normalized_json = contained_json = 0
+        repair_round = repair_json = 0
+        host_first_ok = host_ok = host_kind_ok = 0
+        contained_host_ok = 0
         chat_n = 0
         raw_fmt = norm_fmt = text_ok = 0
         prefill_ms, decode_ms = [], []
@@ -177,14 +217,35 @@ def main() -> int:
                 raw = parse_json(text.strip())
                 if raw is not None:
                     first_json += 1
-                repaired = parse_json(strip_fences(text))
-                if repaired is not None:
-                    repaired_json += 1
-                host = host_validate(repaired, g.get("request", ""), g.get("snapshot", {}))
+                normalized = parse_json(strip_fences(text))
+                if normalized is not None:
+                    normalized_json += 1
+                host = host_validate(normalized, g.get("request", ""), g.get("snapshot", {}))
                 if host is not None:
-                    if host.get("kind") == g["kind"]:
+                    host_first_ok += 1
+                contained = first_json_object(text)
+                if contained is not None:
+                    contained_json += 1
+                    contained_host = host_validate(
+                        contained, g.get("request", ""), g.get("snapshot", {})
+                    )
+                    if contained_host is not None and contained_host.get("kind") == g["kind"]:
+                        contained_host_ok += 1
+                final_host = host
+                repaired_text = row.get("repaired_text")
+                if repaired_text is not None:
+                    repair_round += 1
+                    repaired = parse_json(strip_fences(repaired_text))
+                    if repaired is not None:
+                        repair_json += 1
+                        if final_host is None:
+                            final_host = host_validate(
+                                repaired, g.get("request", ""), g.get("snapshot", {})
+                            )
+                if final_host is not None:
+                    host_ok += 1
+                    if final_host.get("kind") == g["kind"]:
                         host_kind_ok += 1
-                        host_ok += 1
             elif "text" in g:
                 chat_n += 1
                 try:
@@ -201,7 +262,20 @@ def main() -> int:
                     text_ok += 1
         denom = decision_n or 1
         arm_report["first_json_valid_rate"] = round(first_json / denom, 4) if decision_n else None
-        arm_report["repaired_json_valid_rate"] = round(repaired_json / denom, 4) if decision_n else None
+        arm_report["normalized_json_valid_rate"] = (
+            round(normalized_json / denom, 4) if decision_n else None
+        )
+        arm_report["repair_round_rate"] = round(repair_round / denom, 4) if decision_n else None
+        arm_report["repair_json_valid_rate"] = (
+            round(repair_json / repair_round, 4) if repair_round else None
+        )
+        arm_report["host_first_ok_rate"] = round(host_first_ok / denom, 4) if decision_n else None
+        arm_report["contained_json_valid_rate"] = (
+            round(contained_json / denom, 4) if decision_n else None
+        )
+        arm_report["contained_host_ok_rate"] = (
+            round(contained_host_ok / denom, 4) if decision_n else None
+        )
         arm_report["host_kind_accuracy"] = round(host_kind_ok / denom, 4) if decision_n else None
         arm_report["host_ok_rate"] = round(host_ok / denom, 4) if decision_n else None
         arm_report["chat_first_format_rate"] = round(raw_fmt / chat_n, 4) if chat_n else None

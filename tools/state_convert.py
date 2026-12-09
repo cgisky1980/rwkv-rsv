@@ -5,7 +5,8 @@
 """训练器 state 导出（.pth，BF16 [H,V,K]）→ rwkv-rsv 模式 state（.safetensors，F32）。
 
 只接受 `blocks.N.att.time_state` 张量：逐值扩为 F32，保留训练端 `[H,V,K]` 轴序，
-metadata 明写 `axes=H,V,K`；装载端（`rwkv-rsv::state_io`）负责转置到实测布局。
+metadata 明写 `axes=H,V,K`；装载端（`rwkv-rsv::state_io`）按同一轴序原样展平
+（2026-12-09 训练端 logits 对照确认无需转置）。
 
 用法（Python 一律 uv run）：
   uv run tools/state_convert.py \
@@ -114,7 +115,7 @@ def main() -> int:
     }
     if v != k:
         print(
-            f"WARN: time_state 非方阵 [{h},{v},{k}]；装载端会按 [H,V,K]→[H,K,V] 转置",
+            f"WARN: time_state 非方阵 [{h},{v},{k}]；装载端按 [H,V,K] 原样展平",
             file=sys.stderr,
         )
     out.parent.mkdir(parents=True, exist_ok=True)

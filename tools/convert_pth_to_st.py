@@ -1,10 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "safetensors", "torch"]
-# [[tool.uv.index]]
-# name = "pytorch-cu124"
-# url = "https://download.pytorch.org/whl/cu124"
-# priority = "explicit"
 # ///
 """RWKV 原生 .pth → rwkv-rsv .st (safetensors) 转换器。
 
