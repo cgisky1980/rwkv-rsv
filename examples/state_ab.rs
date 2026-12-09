@@ -201,6 +201,7 @@ fn reset_and_decode(
     stop_ids: &[u32],
     stop_strings: &[String],
     json_stop: bool,
+    fence_stop: bool,
 ) -> Result<Decoded, Box<dyn Error>> {
     let started = Instant::now();
     match &arm.flat {
@@ -243,6 +244,17 @@ fn reset_and_decode(
             ttft_ms = started.elapsed().as_millis() as u64;
         }
         text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
+        // 协议 v3：结束围栏 ``` 即停（对象完整且文本以闭栏收尾）。必须先于
+        // 对象边界判定，否则会在 JSON `}` 处提前截断、丢掉闭栏。
+        if fence_stop
+            && first_json_object_end(&text).is_some()
+            && text.trim_end().ends_with("```")
+        {
+            text.truncate(text.trim_end().len());
+            stop_reason = "fence";
+            stop_token = Some(token);
+            break;
+        }
         // 对象边界优先于 stop 串：与桌面 `post_sample` 同序，避免对象后正文里的
         // 空行/角色标记先截断、把 JSON 尾巴留在文本里。
         if json_stop && let Some(end) = first_json_object_end(&text) {
@@ -343,6 +355,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut writer = BufWriter::new(std::fs::File::create(&out_path)?);
     let repair_enabled = std::env::var("REPAIR").is_ok_and(|v| v == "1");
     let json_stop = std::env::var("JSON_STOP").is_ok_and(|v| v == "1");
+    // 协议 v3：FENCE_STOP=1 时以结束围栏 ``` 停止（与 JSON_STOP 互斥，优先围栏）。
+    let fence_stop = std::env::var("FENCE_STOP").is_ok_and(|v| v == "1");
+    let json_stop = json_stop && !fence_stop;
     let mut processed = 0usize;
     for line in std::io::BufReader::new(std::fs::File::open(&data_path)?).lines() {
         let line = line?;
@@ -365,6 +380,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &stop_ids,
                 &stop_strings,
                 json_stop,
+                fence_stop,
             )?;
             let mut repaired_text = None;
             if repair_enabled
@@ -383,6 +399,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         &stop_ids,
                         &stop_strings,
                         json_stop,
+                        fence_stop,
                     )?;
                     repaired_text = Some(repaired.text);
                 }
