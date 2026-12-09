@@ -207,6 +207,8 @@ def main() -> int:
     ap.add_argument("--gold", default="")
     ap.add_argument("--reference", default="zero")
     ap.add_argument("--index", default="", help="index/dev.jsonl；提供时按 language 分层")
+    ap.add_argument("--fence", action="store_true",
+                    help="协议 v3：首次原文先剥离 ```json 围栏再判严格 JSON（first/strict 口径）")
     args = ap.parse_args()
 
     rows = load_jsonl(Path(args.inp))
@@ -250,7 +252,7 @@ def main() -> int:
                 decision_n += 1
                 lang = (index.get(row_id) or {}).get("language", "unknown")
                 lang_stats[lang]["rows"] += 1
-                raw = parse_json(text.strip())
+                raw = parse_json(strip_fences(text) if args.fence else text.strip())
                 if raw is not None:
                     first_json += 1
                     lang_stats[lang]["first_json"] += 1
