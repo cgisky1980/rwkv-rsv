@@ -46,6 +46,8 @@ struct OutRow {
     token_ids: Vec<u32>,
     first_token: Option<u32>,
     prefill_ms: u64,
+    /// 首 token 时延：状态装载 + prefill + 首步采样（含 state 装载开销）。
+    ttft_ms: u64,
     decode_ms: u64,
     /// 宿主式修复轮（首轮解析失败后带校验错误重发一次）的输出。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,6 +184,7 @@ struct Decoded {
     text: String,
     picked: Vec<u32>,
     prefill_ms: u64,
+    ttft_ms: u64,
     decode_ms: u64,
     stop_reason: &'static str,
     stop_token: Option<u32>,
@@ -209,6 +212,7 @@ fn reset_and_decode(
     let mut logits = model.forward_seq_with_state(&mut arm.state, tokens)?;
     let prefill_ms = started.elapsed().as_millis() as u64;
     let decode_started = Instant::now();
+    let mut ttft_ms = prefill_ms;
     let mut picked: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut text = String::new();
     let mut stop_reason = "max";
@@ -221,6 +225,9 @@ fn reset_and_decode(
             break;
         }
         picked.push(token);
+        if picked.len() == 1 {
+            ttft_ms = started.elapsed().as_millis() as u64;
+        }
         text = String::from_utf8_lossy(&tokenizer.decode(&picked)?).into_owned();
         // 对象边界优先于 stop 串：与桌面 `post_sample` 同序，避免对象后正文里的
         // 空行/角色标记先截断、把 JSON 尾巴留在文本里。
@@ -249,6 +256,7 @@ fn reset_and_decode(
         text,
         picked,
         prefill_ms,
+        ttft_ms,
         decode_ms,
         stop_reason,
         stop_token,
@@ -378,6 +386,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     token_ids: decoded.picked.clone(),
                     first_token: decoded.picked.first().copied(),
                     prefill_ms: decoded.prefill_ms,
+                    ttft_ms: decoded.ttft_ms,
                     decode_ms: decoded.decode_ms,
                     repaired_text,
                     stop_reason: decoded.stop_reason.to_string(),

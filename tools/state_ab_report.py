@@ -183,10 +183,14 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--gold", default="")
     ap.add_argument("--reference", default="zero")
+    ap.add_argument("--index", default="", help="index/dev.jsonl；提供时按 language 分层")
     args = ap.parse_args()
 
     rows = load_jsonl(Path(args.inp))
     gold = {row["id"]: row for row in load_jsonl(Path(args.gold))} if args.gold else {}
+    index = (
+        {row["row_id"]: row for row in load_jsonl(Path(args.index))} if args.index else {}
+    )
 
     by_arm: dict[str, dict[str, dict]] = defaultdict(dict)
     for row in rows:
@@ -204,19 +208,26 @@ def main() -> int:
         contained_host_ok = contained_final_host_ok = 0
         chat_n = 0
         raw_fmt = norm_fmt = text_ok = 0
-        prefill_ms, decode_ms = [], []
+        prefill_ms, decode_ms, ttft_ms = [], [], []
+        lang_stats: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"rows": 0, "first_json": 0, "host_ok": 0, "kind_ok": 0}
+        )
         for row_id, row in per_row.items():
             prefill_ms.append(row.get("prefill_ms", 0))
             decode_ms.append(row.get("decode_ms", 0))
+            ttft_ms.append(row.get("ttft_ms", 0))
             g = gold.get(row_id)
             if not g:
                 continue
             text = row.get("text", "")
             if "kind" in g:
                 decision_n += 1
+                lang = (index.get(row_id) or {}).get("language", "unknown")
+                lang_stats[lang]["rows"] += 1
                 raw = parse_json(text.strip())
                 if raw is not None:
                     first_json += 1
+                    lang_stats[lang]["first_json"] += 1
                 normalized = parse_json(strip_fences(text))
                 if normalized is not None:
                     normalized_json += 1
@@ -255,8 +266,10 @@ def main() -> int:
                             )
                 if final_host is not None:
                     host_ok += 1
+                    lang_stats[lang]["host_ok"] += 1
                     if final_host.get("kind") == g["kind"]:
                         host_kind_ok += 1
+                        lang_stats[lang]["kind_ok"] += 1
             elif "text" in g:
                 chat_n += 1
                 try:
@@ -298,7 +311,24 @@ def main() -> int:
         arm_report["decision_rows"] = decision_n
         arm_report["chat_rows"] = chat_n
         arm_report["prefill_ms"] = {"p50": pct(prefill_ms, 0.5), "p95": pct(prefill_ms, 0.95)}
+        arm_report["ttft_ms"] = {"p50": pct(ttft_ms, 0.5), "p95": pct(ttft_ms, 0.95)}
         arm_report["decode_ms"] = {"p50": pct(decode_ms, 0.5), "p95": pct(decode_ms, 0.95)}
+        if index:
+            arm_report["by_language"] = {
+                lang: {
+                    "rows": stat["rows"],
+                    "first_json_valid_rate": (
+                        round(stat["first_json"] / stat["rows"], 4) if stat["rows"] else None
+                    ),
+                    "host_ok_rate": (
+                        round(stat["host_ok"] / stat["rows"], 4) if stat["rows"] else None
+                    ),
+                    "host_kind_accuracy": (
+                        round(stat["kind_ok"] / stat["rows"], 4) if stat["rows"] else None
+                    ),
+                }
+                for lang, stat in sorted(lang_stats.items())
+            }
         if arm != args.reference:
             same_text = same_first = paired = 0
             for row_id, row in per_row.items():
