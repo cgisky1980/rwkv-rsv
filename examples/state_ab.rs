@@ -209,7 +209,21 @@ fn reset_and_decode(
     }
     // 初始态必须复位 v_first 快照标志（快照态语义见 `State::reset_v_first_flag`）。
     arm.state.reset_v_first_flag();
-    let mut logits = model.forward_seq_with_state(&mut arm.state, tokens)?;
+    // 与桌面 `PREFILL_CHUNK` 对齐：可选分块 prefill（`PREFILL_CHUNK=768`），
+    // 避免离线单次前向与产品分块前向的数值差异影响 checkpoint 选择。
+    let chunk: usize = std::env::var("PREFILL_CHUNK")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut logits = if chunk > 0 && tokens.len() > chunk {
+        let mut out = Vec::new();
+        for part in tokens.chunks(chunk) {
+            out = model.forward_seq_with_state(&mut arm.state, part)?;
+        }
+        out
+    } else {
+        model.forward_seq_with_state(&mut arm.state, tokens)?
+    };
     let prefill_ms = started.elapsed().as_millis() as u64;
     let decode_started = Instant::now();
     let mut ttft_ms = prefill_ms;
