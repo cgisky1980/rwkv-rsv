@@ -201,7 +201,7 @@ def main() -> int:
         first_json = normalized_json = contained_json = 0
         repair_round = repair_json = 0
         host_first_ok = host_ok = host_kind_ok = 0
-        contained_host_ok = 0
+        contained_host_ok = contained_final_host_ok = 0
         chat_n = 0
         raw_fmt = norm_fmt = text_ok = 0
         prefill_ms, decode_ms = [], []
@@ -223,16 +223,27 @@ def main() -> int:
                 host = host_validate(normalized, g.get("request", ""), g.get("snapshot", {}))
                 if host is not None:
                     host_first_ok += 1
+                repaired_text = row.get("repaired_text")
                 contained = first_json_object(text)
+                contained_final = None
                 if contained is not None:
                     contained_json += 1
                     contained_host = host_validate(
                         contained, g.get("request", ""), g.get("snapshot", {})
                     )
-                    if contained_host is not None and contained_host.get("kind") == g["kind"]:
-                        contained_host_ok += 1
+                    if contained_host is not None:
+                        contained_final = contained_host
+                        if contained_host.get("kind") == g["kind"]:
+                            contained_host_ok += 1
+                if contained_final is None and repaired_text is not None:
+                    repaired_contained = first_json_object(repaired_text)
+                    if repaired_contained is not None:
+                        contained_final = host_validate(
+                            repaired_contained, g.get("request", ""), g.get("snapshot", {})
+                        )
+                if contained_final is not None and contained_final.get("kind") == g["kind"]:
+                    contained_final_host_ok += 1
                 final_host = host
-                repaired_text = row.get("repaired_text")
                 if repaired_text is not None:
                     repair_round += 1
                     repaired = parse_json(strip_fences(repaired_text))
@@ -275,6 +286,9 @@ def main() -> int:
         )
         arm_report["contained_host_ok_rate"] = (
             round(contained_host_ok / denom, 4) if decision_n else None
+        )
+        arm_report["contained_final_host_ok_rate"] = (
+            round(contained_final_host_ok / denom, 4) if decision_n else None
         )
         arm_report["host_kind_accuracy"] = round(host_kind_ok / denom, 4) if decision_n else None
         arm_report["host_ok_rate"] = round(host_ok / denom, 4) if decision_n else None
