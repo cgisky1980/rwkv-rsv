@@ -11,6 +11,8 @@
 //!   （`<前缀>-zero.f32` / `<前缀>-mode.f32`，训练端探针对照用）；
 //! - `LOGITS_ALL=1`（可选）另写逐位置 logits `<前缀>-zero-all.f32` /
 //!   `<前缀>-mode-all.f32`（扁平 [T, vocab]，T ≤ 8）；
+//! - `DECODE_SUFFIX_LEN`（可选）将末尾指定数量的 token 逐个解码，
+//!   另存最后位置的 `<前缀>-decode.f32` 供同一输入的两条前向路径对照；
 //! - `VOCAB_SHA256` / `BASE_MODEL_SHA256`（可选）跳过重新计算。
 //!
 //! 输出 JSON 报告（stdout）：往返 max_diff、零态/模式态 logits 最大差、首 token top-5。
@@ -148,6 +150,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mode_logits = model.forward_seq_with_state(&mut mode_state, &tokens)?;
         if let Ok(prefix) = std::env::var("LOGITS_OUT") {
             write_logits(&prefix, "mode", &mode_logits)?;
+            if let Ok(value) = std::env::var("DECODE_SUFFIX_LEN") {
+                let suffix: usize = value.parse()?;
+                if suffix == 0 || suffix >= tokens.len() {
+                    return Err("DECODE_SUFFIX_LEN must leave a nonempty prefix and suffix".into());
+                }
+                let split = tokens.len() - suffix;
+                let mut stepped = model.create_state()?;
+                model.state_load(&stepped, &loaded.flat)?;
+                stepped.reset_v_first_flag();
+                model.forward_seq_with_state(&mut stepped, &tokens[..split])?;
+                let mut logits = Vec::new();
+                for token in &tokens[split..] {
+                    logits = model.forward_with_state(&mut stepped, &[*token])?;
+                }
+                write_logits(&prefix, "decode", &logits)?;
+            }
             if std::env::var("LOGITS_ALL").is_ok_and(|v| v == "1") {
                 let mut all_state = model.create_state()?;
                 model.state_load(&all_state, &loaded.flat)?;
