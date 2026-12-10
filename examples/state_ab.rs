@@ -232,6 +232,10 @@ fn reset_and_decode(
     let mut text = String::new();
     let mut stop_reason = "max";
     let mut stop_token = None;
+    // Diagnostic reference: recompute logits from the same initial state at
+    // every position, so a decode-kernel discrepancy cannot compound.
+    let full_prefix = std::env::var("FULL_PREFIX_REFERENCE").as_deref() == Ok("1");
+    let seq_step = std::env::var("SEQ_STEP_REFERENCE").as_deref() == Ok("1");
     for _ in 0..max_tokens {
         let token = argmax(&logits);
         if stop_ids.contains(&token) {
@@ -273,7 +277,19 @@ fn reset_and_decode(
             stop_token = Some(token);
             break;
         }
-        logits = model.forward_with_state(&mut arm.state, &[token])?;
+        logits = if full_prefix {
+            match &arm.flat {
+                Some(flat) => model.state_load(&arm.state, flat)?,
+                None => model.reset_state_of(&arm.state)?,
+            }
+            arm.state.reset_v_first_flag();
+            let prefix = [tokens, picked.as_slice()].concat();
+            model.forward_seq_with_state(&mut arm.state, &prefix)?
+        } else if seq_step {
+            model.forward_seq_with_state(&mut arm.state, &[token])?
+        } else {
+            model.forward_with_state(&mut arm.state, &[token])?
+        };
     }
     let decode_ms = decode_started.elapsed().as_millis() as u64;
     Ok(Decoded {
